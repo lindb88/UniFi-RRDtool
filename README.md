@@ -29,6 +29,10 @@ draws nine graphs:
   with average bits/s and total GB per category. Needs Traffic
   Identification (DPI) turned on in UniFi.
 
+Above the graphs, a status box shows how many UniFi devices you have
+(gateways, switches, access points) and the ports on all of them: total,
+used (link up) and free.
+
 The main page (`index.html`) shows the last day. It links to the month,
 quarter and year pages.
 

@@ -216,6 +216,7 @@ def collect(key):
     """Return the current values as a dict; a value is None if unknown."""
     v = dict(rx=None, tx=None, cpu=None, mem_used=None, mem_total=None,
              wired=0, wireless=0, uptime=None, gateways=0,
+             devices={}, ports_total=0, ports_used=0,
              poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={},
              latency=None, internet_up=None, drops=None)
 
@@ -260,6 +261,13 @@ def collect(key):
         if meta.get("rc") != "ok":
             raise Fail("device list refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
         for dev in d.get("data") or []:
+            # Status box: devices by kind, and ports in use (link up) or free.
+            kind = DEVICE_KINDS.get(str(dev.get("type", "")), "other")
+            v["devices"][kind] = v["devices"].get(kind, 0) + 1
+            for p in dev.get("port_table") or []:
+                if isinstance(p, dict) and "up" in p:
+                    v["ports_total"] += 1
+                    v["ports_used"] += 1 if p.get("up") else 0
             # PoE: switches list per-port watts in port_table.
             poe_ports = []
             for p in dev.get("port_table") or []:
@@ -825,6 +833,12 @@ section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 1
 section h2 { font-size: 15px; margin: 2px 4px 8px; font-weight: 600; }
 img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24px; }
+.status { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.status div { display: flex; flex-direction: column; padding: 4px 8px; }
+.status b { font-size: 26px; font-weight: 600; }
+.status span { font-weight: 600; }
+.status small { color: #6B7280; font-size: 12px; }
+@media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr); } }
 """
 
 
@@ -838,8 +852,47 @@ def fmt_uptime(sec):
     return f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
 
 
+DEVICE_KINDS = {"ugw": "gateway", "udm": "gateway", "uxg": "gateway",
+                "usw": "switch", "uap": "access point"}
+PLURAL = {"switch": "switches"}
+
+
+def _status_file():
+    return os.path.join(os.path.dirname(RRD_FILE), "status.json")
+
+
+def save_status(v):
+    data = {k: v[k] for k in ("devices", "ports_total", "ports_used")}
+    with open(_status_file() + ".tmp", "w") as fh:
+        json.dump(data, fh)
+    os.replace(_status_file() + ".tmp", _status_file())
+
+
+def status_html():
+    try:
+        with open(_status_file()) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    devs = st.get("devices") or {}
+    n = sum(devs.values())
+    order = ["gateway", "switch", "access point", "other"]
+    parts = [f"{devs[k]} {PLURAL.get(k, k + 's') if devs[k] != 1 else k}"
+             for k in order if devs.get(k)]
+    total, used = st.get("ports_total", 0), st.get("ports_used", 0)
+    tiles = [("Devices", n, ", ".join(parts)),
+             ("Ports", total, "on all devices"),
+             ("Used", used, "link up"),
+             ("Free", total - used, "no link")]
+    return '<section class="status">' + "".join(
+        f'<div><b>{html.escape(str(val))}</b><span>{html.escape(name)}</span>'
+        f'<small>{html.escape(note)}</small></div>'
+        for name, val, note in tiles) + "</section>"
+
+
 def write_pages(status):
     t = html.escape(TITLE)
+    status_box = status_html()
     for period, plabel, _, _ in PERIODS:
         nav = "".join(
             f'<a href="{"index" if p == "day" else p}.html"{" class=on" if p == period else ""}>{pl}</a>'
@@ -866,6 +919,7 @@ def write_pages(status):
 <body>
 <header><h1>{t}</h1><nav>{nav}</nav></header>
 <main>
+{status_box}
 {chr(10).join(sections)}
 </main>
 <footer>{html.escape(status)}</footer>
@@ -924,6 +978,8 @@ def print_summary(v):
     print("  WAN counters: " + ("found" if v["gateways"] else "NOT found"))
     print(f"  CPU: {v['cpu']}%   memory used: {int((v['mem_used'] or 0) / 1e6)} MB")
     print(f"  clients: {v['wired']} wired, {v['wireless']} wireless")
+    print(f"  devices: {sum(v['devices'].values())}   ports: {v['ports_total']} "
+          f"({v['ports_used']} used, {v['ports_total'] - v['ports_used']} free)")
     ports = ", ".join(f"{v['poe_port_names'][ds][2]} {w:.1f} W"
                       for ds, w in sorted(v["poe_ports"].items(), key=lambda kv: v["poe_port_names"][kv[0]][1]))
     print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)" + (f" ({ports})" if ports else ""))
@@ -1014,6 +1070,7 @@ def main():
                 v = collect(read_key())
                 update_rrd(v)
                 update_internet_rrd(v)
+                save_status(v)
                 if not v["gateways"]:
                     problems.append("no gateway with WAN counters found")
                 up = fmt_uptime(v["uptime"])
