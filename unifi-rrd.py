@@ -216,7 +216,7 @@ def collect(key):
     """Return the current values as a dict; a value is None if unknown."""
     v = dict(rx=None, tx=None, cpu=None, mem_used=None, mem_total=None,
              wired=0, wireless=0, uptime=None, gateways=0,
-             poe=None, poe_budget=None, switches=0,
+             poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={},
              latency=None, internet_up=None, drops=None)
 
     sites = get_all(API + "/sites", key)
@@ -261,15 +261,30 @@ def collect(key):
             raise Fail("device list refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
         for dev in d.get("data") or []:
             # PoE: switches list per-port watts in port_table.
-            poe_ports = [num(p.get("poe_power")) for p in dev.get("port_table") or []
-                         if isinstance(p, dict) and p.get("port_poe")]
-            poe_ports = [w for w in poe_ports if w is not None]
+            poe_ports = []
+            for p in dev.get("port_table") or []:
+                if not (isinstance(p, dict) and p.get("port_poe")):
+                    continue
+                w = num(p.get("poe_power"))
+                idx = p.get("port_idx")
+                if w is None or not isinstance(idx, int):
+                    continue
+                poe_ports.append((idx, w, str(p.get("name") or "")))
             if poe_ports and dev.get("type") != "uap":
                 v["switches"] += 1
-                v["poe"] = (v["poe"] or 0) + sum(poe_ports)
+                v["poe"] = (v["poe"] or 0) + sum(w for _, w, _ in poe_ports)
                 budget = num(dev.get("total_max_power"))
                 if budget:
                     v["poe_budget"] = (v["poe_budget"] or 0) + budget
+                mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-4:] or "0000"
+                sw_name = str(dev.get("name") or dev.get("model") or "Switch")
+                for idx, w, pname in poe_ports:
+                    ds = f"p{mac}_{idx}"
+                    v["poe_ports"][ds] = w
+                    label = f"Port {idx}"
+                    if pname and pname.lower() != label.lower():
+                        label += f" {pname}"
+                    v["poe_port_names"][ds] = (sw_name, idx, label)
 
             ports = [p for k, p in dev.items()
                      if WAN_PORT.match(k) and isinstance(p, dict)
@@ -439,6 +454,7 @@ def rrdtool(*args):
         raise Fail("rrdtool is not installed (apt install rrdtool)")
     if r.returncode != 0:
         raise Fail(f"rrdtool {args[0]} failed: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
 
 
 def _rras():
@@ -451,6 +467,56 @@ def _rras():
             f"RRA:{cf}:0.5:288:800",   # 1 day for ~2 years     (year)
         ]
     return rra
+
+
+def _poe_ports_file():
+    return os.path.join(os.path.dirname(POE_RRD_FILE), "poe-ports.rrd")
+
+
+def _poe_names_file():
+    return os.path.join(os.path.dirname(POE_RRD_FILE), "poe-ports.json")
+
+
+def _poe_port_labels():
+    """{ds: legend label} for every port stored so far, in port order."""
+    try:
+        with open(_poe_names_file()) as fh:
+            names = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    items = sorted(names.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+    multi = len({n[0] for _, n in items}) > 1
+    return {ds: (f"{n[0]} " if multi else "") + n[2] for ds, n in items}
+
+
+def update_poe_ports_rrd(v):
+    ports = v["poe_ports"]
+    if not ports:
+        return
+    path = _poe_ports_file()
+    if not os.path.exists(path):
+        rrdtool("create", path, "--step", STEP, "--no-overwrite",
+                *[f"DS:{ds}:GAUGE:{HEARTBEAT}:0:U" for ds in sorted(ports)], *_rras())
+    else:
+        info = rrdtool("info", path) or ""
+        have = set(re.findall(r"^ds\[([^\]]+)\]\.index", info, re.M))
+        new = [ds for ds in sorted(ports) if ds not in have]
+        if new and have:   # a port started giving PoE, or a new switch
+            rrdtool("tune", path, *[f"DS:{ds}:GAUGE:{HEARTBEAT}:0:U" for ds in new])
+    names = {}
+    try:
+        with open(_poe_names_file()) as fh:
+            names = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    if any(names.get(ds) != list(n) for ds, n in v["poe_port_names"].items()):
+        names.update({ds: list(n) for ds, n in v["poe_port_names"].items()})
+        with open(_poe_names_file() + ".tmp", "w") as fh:
+            json.dump(names, fh)
+        os.replace(_poe_names_file() + ".tmp", _poe_names_file())
+    order = sorted(ports)
+    rrdtool("update", path, "--template", ":".join(order),
+            "N:" + ":".join(f"{ports[ds]:.2f}" for ds in order))
 
 
 def create_poe_rrd():
@@ -532,6 +598,7 @@ def update_rrd(v):
     ])
     rrdtool("update", RRD_FILE, "N:" + values)
     rrdtool("update", POE_RRD_FILE, f"N:{f(v['poe'])}:{f(v['poe_budget'])}")
+    update_poe_ports_rrd(v)
 
 
 # ---------------------------------------------------------------- graphs --
@@ -547,6 +614,8 @@ COLORS = [
 BLUE, ORANGE, GREEN, PURPLE, GREY = "#2563EB", "#EA580C", "#16A34A", "#9333EA", "#6B7280"
 YELLOW = "#CA8A04"
 RED, DARK = "#DC2626", "#111827"
+PORT_COLORS = ["#2563EB", "#16A34A", "#EA580C", "#9333EA", "#0891B2",
+               "#DB2777", "#CA8A04", "#4B5563"]
 
 
 def graph_defs(name):
@@ -672,21 +741,36 @@ def graph_defs(name):
         return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
     if name == "poe":
         q = POE_RRD_FILE.replace(":", "\\:")
-        return ["--vertical-label", "watts", "--lower-limit", "0", "--units-exponent", "0"], [
+        pq = _poe_ports_file().replace(":", "\\:")
+        labels = _poe_port_labels() if os.path.exists(_poe_ports_file()) else {}
+        d = [
             f"DEF:p={q}:poe:AVERAGE", f"DEF:pm={q}:poe:MAX",
             f"DEF:b={q}:poe_budget:AVERAGE",
             # watts / 1000 = kW; summed over seconds by TOTAL = kWs; / 3600 = kWh
             "CDEF:pk=p,3600000,/",
             "VDEF:pl=p,LAST", "VDEF:pa=p,AVERAGE", "VDEF:pp=pm,MAXIMUM",
             "VDEF:pe=pk,TOTAL", "VDEF:bl=b,LAST",
-            "COMMENT:            Current   Average      Peak\\n",
-            f"AREA:p{YELLOW}A0:PoE used ",
+            "COMMENT:                          Current   Average      Peak\\n",
+        ]
+        for i, (ds, label) in enumerate(labels.items()):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            label = label.replace(":", " ").replace("\\", "/")[:24]
+            d += [f"DEF:{ds}={pq}:{ds}:AVERAGE", f"DEF:{ds}m={pq}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}m,MAXIMUM",
+                  f"AREA:{ds}{col}C0:{label:<24}" + (":STACK" if i else ""),
+                  f"GPRINT:{ds}l:%7.1lf W", f"GPRINT:{ds}a:%7.1lf W", f"GPRINT:{ds}p:%7.1lf W\\n"]
+        if labels:
+            d.append(f"LINE1.5:p{DARK}:{'Total':<24}")
+        else:
+            d.append(f"AREA:p{YELLOW}A0:{'Total':<24}")
+        d += [
             "GPRINT:pl:%7.1lf W", "GPRINT:pa:%7.1lf W", "GPRINT:pp:%7.1lf W\\n",
-            f"LINE1.5:b{GREY}:Budget   :dashes",
+            f"LINE1.5:b{GREY}:{'Budget':<24}:dashes",
             "GPRINT:bl:%7.1lf W\\n",
             "COMMENT:\\s",
             "GPRINT:pe:Energy used by PoE devices\\: %.2lf kWh\\r",
         ]
+        return ["--vertical-label", "watts", "--lower-limit", "0", "--units-exponent", "0"], d
     raise ValueError(name)
 
 
@@ -840,7 +924,9 @@ def print_summary(v):
     print("  WAN counters: " + ("found" if v["gateways"] else "NOT found"))
     print(f"  CPU: {v['cpu']}%   memory used: {int((v['mem_used'] or 0) / 1e6)} MB")
     print(f"  clients: {v['wired']} wired, {v['wireless']} wireless")
-    print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)")
+    ports = ", ".join(f"{v['poe_port_names'][ds][2]} {w:.1f} W"
+                      for ds, w in sorted(v["poe_ports"].items(), key=lambda kv: v["poe_port_names"][kv[0]][1]))
+    print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)" + (f" ({ports})" if ports else ""))
     print("  internet: " + {100: "up", 0: "DOWN"}.get(v["internet_up"], "unknown")
           + f", latency {v['latency']} ms")
     print("  top apps, last 5 min: " + (", ".join(

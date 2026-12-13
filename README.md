@@ -12,9 +12,10 @@ draws nine graphs:
 - **CPU**: total CPU usage in %
 - **Memory**: used vs total
 - **Clients**: wired and wireless, stacked
-- **PoE**: total watts drawn from the PoE switch, with its budget as a
-  dashed line and the energy (kWh) used over the period. Switches without
-  PoE are skipped.
+- **PoE**: watts per PoE port, stacked, with the total as a line, the
+  switch's budget as a dashed line and the energy (kWh) used over the
+  period. Ports are labelled with the name you gave them in UniFi.
+  Switches without PoE are skipped.
 - **Blocked flows**: blocked traffic per 5 minutes from Insights > Flows,
   stacked by risk level (low, medium, high) with a total line, and the total
   count for the period.
@@ -105,6 +106,9 @@ Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 - **PoE** is kept in its own file, `/var/lib/unifi-rrd/poe.rrd`, with the
   same steps. The budget comes from the switch; if it reports none,
   `POE_BUDGET` at the top of the script (60 W) is used.
+- **PoE per port** is kept in `poe-ports.rrd`, with the port names in
+  `poe-ports.json`. A port that starts giving PoE later is added to the
+  file automatically (`rrdtool tune`).
 - **Flows** come from the same internal endpoint the Flows page uses
   (`/v2/api/site/<site>/traffic-flows`). It is not part of UniFi's official
   API, so a UniFi Network update could change it; the other graphs keep
