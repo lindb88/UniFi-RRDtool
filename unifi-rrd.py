@@ -14,6 +14,7 @@ Usage:
   unifi-rrd.py --check            the same, as a short summary
   unifi-rrd.py --graphs           redraw every graph and page now, no fetch
   unifi-rrd.py --fingerprint URL  print the console's certificate fingerprint
+  unifi-rrd.py --pair-dirigera HUB  pair with an IKEA DIRIGERA hub (optional)
 
 Needs only python3 and rrdtool. Runs on Debian and OpenBSD.
 """
@@ -47,12 +48,20 @@ POE_BUDGET = 60
 WEB_DIR = "/var/www/unifi-rrd"
 TITLE = "Router"
 
+# IKEA DIRIGERA hub (optional, read-only). Set up with:
+#   unifi-rrd.py --pair-dirigera 192.168.1.50
+# which fills in these three. Leave DIRIGERA_HUB empty to turn it off.
+DIRIGERA_HUB = ""
+DIRIGERA_TOKEN_FILE = "/etc/unifi-rrd/dirigera.token"
+DIRIGERA_FINGERPRINT = ""
+
 GRAPH_WIDTH = 800
 GRAPH_HEIGHT = 200
 
 # ------------------------------------------------------------ end settings --
 
 import argparse
+import base64
 import datetime
 import fcntl
 import hashlib
@@ -62,6 +71,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -452,6 +462,274 @@ def collect_apps(key, sites=None, commit=True):
     return out
 
 
+# --------------------------------------------------------- IKEA DIRIGERA --
+# Read-only. After pairing, the script only ever sends GET requests to the
+# hub: it reads power, on/off, sensor values and battery, and never switches
+# or changes a device. The hub's API is unofficial (reverse-engineered by the
+# community), so an IKEA firmware update could change it.
+
+DIRIGERA_PORT = 8443
+
+# metric, device attribute, graph title, unit, rrd min:max
+IKEA_METRICS = [
+    ("power", "currentActivePower", "IKEA power", "W", "0:U"),
+    ("temperature", "currentTemperature", "Temperature", "°C", "U:U"),
+    ("humidity", "currentRH", "Humidity", "%", "0:100"),
+    ("pm25", "currentPM25", "PM2.5", "µg/m³", "0:U"),
+    ("co2", "currentCO2", "CO2", "ppm", "0:U"),
+    ("voc", "vocIndex", "VOC index", "", "0:U"),
+]
+IKEA_KINDS = {"light": "light", "outlet": "plug", "environmentSensor": "sensor",
+              "motionSensor": "motion sensor", "openCloseSensor": "door sensor",
+              "blinds": "blind", "airPurifier": "air purifier", "speaker": "speaker",
+              "lightController": "remote", "blindsController": "remote",
+              "soundController": "remote", "shortcutController": "button",
+              "waterSensor": "leak sensor"}
+
+
+def _ikea_dir():
+    return os.path.dirname(RRD_FILE)
+
+
+def _ikea_rrd(metric):
+    return os.path.join(_ikea_dir(), f"ikea-{metric}.rrd")
+
+
+def _hub_base():
+    h = re.sub(r"^https?://", "", DIRIGERA_HUB.strip()).rstrip("/")
+    if h.count(":") == 0:
+        h += f":{DIRIGERA_PORT}"
+    return "https://" + h
+
+
+def _hub_request(method, path, fp, token=None, form=None):
+    """One request to the hub, checking its certificate against fp."""
+    conn = _connect(_hub_base(), pinned=True)
+    try:
+        der = conn.sock.getpeercert(binary_form=True)
+        if hashlib.sha256(der).hexdigest() != _norm_fp(fp):
+            raise Fail("the DIRIGERA hub's certificate does not match DIRIGERA_FINGERPRINT "
+                       f"(it is {_fmt_fp(der)}); pair again with --pair-dirigera")
+        headers = {"Accept": "application/json", "User-Agent": "unifi-rrd/" + VERSION}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = None
+        if form is not None:
+            data = urllib.parse.urlencode(form).encode()
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read(MAX_BYTES + 1)
+    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+        raise Fail(f"request to the DIRIGERA hub failed: {e}")
+    finally:
+        conn.close()
+    if resp.status in (401, 403):
+        raise Fail(f"the DIRIGERA hub refused the request (HTTP {resp.status})")
+    if resp.status != 200:
+        raise Fail(f"HTTP {resp.status} from the DIRIGERA hub for {path.split('?')[0]}")
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise Fail("the DIRIGERA hub did not answer with JSON")
+
+
+def set_config(updates):
+    """Write KEY = value lines into CONFIG_FILE, keeping everything else."""
+    try:
+        with open(CONFIG_FILE) as fh:
+            lines = fh.read().splitlines()
+        st = os.stat(CONFIG_FILE)
+    except FileNotFoundError:
+        lines, st = [], None
+    left = dict(updates)
+    for i, line in enumerate(lines):
+        key = line.partition("=")[0].strip()
+        if key in left:
+            lines[i] = f"{key} = {left.pop(key)}"
+    lines += [f"{k} = {v}" for k, v in left.items()]
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    if st:
+        os.chmod(tmp, st.st_mode & 0o777)
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except PermissionError:
+            pass
+    os.replace(tmp, CONFIG_FILE)
+    globals().update(updates)
+
+
+def pair_dirigera(hub):
+    """Pair with the hub (press its button), save the token and settings."""
+    global DIRIGERA_HUB
+    DIRIGERA_HUB = hub
+    conn = _connect(_hub_base(), pinned=True)
+    try:
+        fp = _fmt_fp(conn.sock.getpeercert(binary_form=True))
+    finally:
+        conn.close()
+    say = lambda m: print(m, file=sys.stderr)
+    say(f"Hub certificate fingerprint: {fp}")
+
+    verifier = base64.urlsafe_b64encode(os.urandom(96)).decode().rstrip("=")[:128]
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    q = urllib.parse.urlencode({"audience": "homesmart.local", "response_type": "code",
+                                "code_challenge": challenge, "code_challenge_method": "S256"})
+    code = (_hub_request("GET", "/v1/oauth/authorize?" + q, fp) or {}).get("code")
+    if not code:
+        raise Fail("the hub did not start pairing (no code in its answer)")
+
+    token = None
+    for attempt in range(3):
+        say("\nPress the action button on the bottom of the DIRIGERA hub,"
+            "\nthen press Enter here (within 60 seconds).")
+        try:
+            input()
+        except EOFError:
+            raise Fail("pairing needs a terminal to wait for the button press")
+        try:
+            ans = _hub_request("POST", "/v1/oauth/token", fp, form={
+                "code": code, "code_verifier": verifier,
+                "name": "unifi-rrd on " + socket.gethostname(),
+                "grant_type": "authorization_code"})
+            token = (ans or {}).get("access_token")
+            if token:
+                break
+        except Fail as e:
+            say(f"Not yet: {e}")
+    if not token:
+        raise Fail("pairing failed; the button press was not seen. If this keeps "
+                   "timing out, check that the network's MTU is 1500.")
+
+    old = os.umask(0o027)
+    try:
+        with open(DIRIGERA_TOKEN_FILE + ".tmp", "w") as fh:
+            fh.write(token + "\n")
+    finally:
+        os.umask(old)
+    try:  # readable by the group that may read the settings
+        os.chown(DIRIGERA_TOKEN_FILE + ".tmp", 0, os.stat(os.path.dirname(CONFIG_FILE)).st_gid)
+    except OSError:
+        pass
+    os.replace(DIRIGERA_TOKEN_FILE + ".tmp", DIRIGERA_TOKEN_FILE)
+    set_config({"DIRIGERA_HUB": hub, "DIRIGERA_FINGERPRINT": fp,
+                "DIRIGERA_TOKEN_FILE": DIRIGERA_TOKEN_FILE})
+    say(f"Paired. Token saved in {DIRIGERA_TOKEN_FILE}; settings in {CONFIG_FILE}.")
+
+
+def _ikea_ds(device_id):
+    return "d" + hashlib.sha1(str(device_id).encode()).hexdigest()[:12]
+
+
+def collect_ikea():
+    """Read every device on the hub (GET only). Returns a dict with the
+    device list for the page, the per-metric values and the on counts."""
+    try:
+        with open(DIRIGERA_TOKEN_FILE) as fh:
+            token = fh.read().strip()
+    except OSError as e:
+        raise Fail(f"IKEA: cannot read the token: {e}")
+    try:
+        devices = _hub_request("GET", "/v1/devices", DIRIGERA_FINGERPRINT, token=token)
+    except Fail as e:
+        raise Fail(f"IKEA: {e}")
+    if not isinstance(devices, list):
+        raise Fail("IKEA: unexpected answer from the hub")
+
+    out = {"devices": [], "metrics": {m[0]: {} for m in IKEA_METRICS}, "names": {},
+           "lights": 0, "lights_on": 0, "plugs": 0, "plugs_on": 0}
+    for d in devices:
+        if not isinstance(d, dict) or d.get("deviceType") == "gateway":
+            continue
+        a = d.get("attributes") or {}
+        dtype = str(d.get("deviceType") or d.get("type") or "")
+        kind = IKEA_KINDS.get(dtype, dtype or "device")
+        name = str(a.get("customName") or a.get("model") or kind)
+        room = str((d.get("room") or {}).get("name") or "")
+        reachable = d.get("isReachable", True) is not False
+        ds = _ikea_ds(d.get("id"))
+        out["names"][ds] = f"{name} ({room})" if room else name
+
+        is_on = a.get("isOn") if isinstance(a.get("isOn"), bool) else None
+        if kind == "light":
+            out["lights"] += 1
+            out["lights_on"] += 1 if (is_on and reachable) else 0
+        elif kind == "plug":
+            out["plugs"] += 1
+            out["plugs_on"] += 1 if (is_on and reachable) else 0
+
+        readings = []
+        for metric, attr, _, unit, _ in IKEA_METRICS:
+            val = num(a.get(attr))
+            if val is None:
+                continue
+            if reachable:
+                out["metrics"][metric][ds] = val
+            prefix = {"pm25": "PM2.5 ", "co2": "CO2 ", "voc": "VOC "}.get(metric, "")
+            readings.append(f"{prefix}{val:g} {unit}".strip())
+        if kind == "light" and is_on and num(a.get("lightLevel")) is not None:
+            readings.append(f"{num(a.get('lightLevel')):g}% bright")
+        out["devices"].append({
+            "name": name, "room": room, "kind": kind, "reachable": reachable,
+            "on": is_on, "readings": readings,
+            "battery": num(a.get("batteryPercentage")),
+        })
+    out["devices"].sort(key=lambda x: (x["room"].lower(), x["name"].lower()))
+    return out
+
+
+def update_ikea_rrds(ik):
+    _merge_names(os.path.join(_ikea_dir(), "ikea-names.json"), ik["names"])
+    for metric, _, _, _, minmax in IKEA_METRICS:
+        update_dynamic_rrd(_ikea_rrd(metric), ik["metrics"][metric], minmax)
+    path = _ikea_rrd("on")
+    if ik["lights"] or ik["plugs"]:
+        if not os.path.exists(path):
+            rrdtool("create", path, "--step", STEP, "--no-overwrite",
+                    f"DS:lights:GAUGE:{HEARTBEAT}:0:U", f"DS:plugs:GAUGE:{HEARTBEAT}:0:U",
+                    *_rras())
+        rrdtool("update", path, f"N:{ik['lights_on']}:{ik['plugs_on']}")
+    with open(os.path.join(_ikea_dir(), "ikea-status.json.tmp"), "w") as fh:
+        json.dump({"devices": ik["devices"], "time": int(time.time())}, fh)
+    os.replace(os.path.join(_ikea_dir(), "ikea-status.json.tmp"),
+               os.path.join(_ikea_dir(), "ikea-status.json"))
+
+
+def _ikea_labels():
+    try:
+        with open(os.path.join(_ikea_dir(), "ikea-names.json")) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _rrd_ds(path):
+    """The data sources in an RRD, in the order they were added."""
+    if not os.path.exists(path):
+        return []
+    try:
+        info = rrdtool("info", path) or ""
+    except Fail:
+        return []
+    found = re.findall(r"^ds\[([^\]]+)\]\.index = (\d+)", info, re.M)
+    return [ds for ds, _ in sorted(found, key=lambda x: int(x[1]))]
+
+
+def active_graphs():
+    """The router graphs, plus the IKEA graphs that have data."""
+    graphs = list(GRAPHS)
+    if DIRIGERA_HUB.strip():
+        if os.path.exists(_ikea_rrd("on")):
+            graphs.append(("ikea-on", "IKEA lights and plugs on"))
+        for metric, _, title, _, _ in IKEA_METRICS:
+            if os.path.exists(_ikea_rrd(metric)):
+                graphs.append((f"ikea-{metric}", title))
+    return graphs
+
+
 # -------------------------------------------------------------- rrdtool --
 
 def rrdtool(*args):
@@ -497,34 +775,46 @@ def _poe_port_labels():
     return {ds: (f"{n[0]} " if multi else "") + n[2] for ds, n in items}
 
 
-def update_poe_ports_rrd(v):
-    ports = v["poe_ports"]
-    if not ports:
+def update_dynamic_rrd(path, values, minmax="0:U"):
+    """Update an RRD with one data source per item (a PoE port, an IKEA
+    device). Items seen for the first time are added with rrdtool tune;
+    items missing this run are stored as unknown."""
+    if not values:
         return
-    path = _poe_ports_file()
     if not os.path.exists(path):
         rrdtool("create", path, "--step", STEP, "--no-overwrite",
-                *[f"DS:{ds}:GAUGE:{HEARTBEAT}:0:U" for ds in sorted(ports)], *_rras())
+                *[f"DS:{ds}:GAUGE:{HEARTBEAT}:{minmax}" for ds in sorted(values)], *_rras())
     else:
         info = rrdtool("info", path) or ""
         have = set(re.findall(r"^ds\[([^\]]+)\]\.index", info, re.M))
-        new = [ds for ds in sorted(ports) if ds not in have]
-        if new and have:   # a port started giving PoE, or a new switch
-            rrdtool("tune", path, *[f"DS:{ds}:GAUGE:{HEARTBEAT}:0:U" for ds in new])
+        new = [ds for ds in sorted(values) if ds not in have]
+        if new and have:
+            rrdtool("tune", path, *[f"DS:{ds}:GAUGE:{HEARTBEAT}:{minmax}" for ds in new])
+    order = sorted(values)
+    rrdtool("update", path, "--template", ":".join(order),
+            "N:" + ":".join("U" if values[ds] is None else f"{values[ds]:.2f}" for ds in order))
+
+
+def _merge_names(path, new):
+    """Keep a JSON file of {data source: label}, updated when labels change."""
     names = {}
     try:
-        with open(_poe_names_file()) as fh:
+        with open(path) as fh:
             names = json.load(fh)
     except (OSError, ValueError):
         pass
-    if any(names.get(ds) != list(n) for ds, n in v["poe_port_names"].items()):
-        names.update({ds: list(n) for ds, n in v["poe_port_names"].items()})
-        with open(_poe_names_file() + ".tmp", "w") as fh:
+    if any(names.get(k) != v for k, v in new.items()):
+        names.update(new)
+        with open(path + ".tmp", "w") as fh:
             json.dump(names, fh)
-        os.replace(_poe_names_file() + ".tmp", _poe_names_file())
-    order = sorted(ports)
-    rrdtool("update", path, "--template", ":".join(order),
-            "N:" + ":".join(f"{ports[ds]:.2f}" for ds in order))
+        os.replace(path + ".tmp", path)
+
+
+def update_poe_ports_rrd(v):
+    if not v["poe_ports"]:
+        return
+    _merge_names(_poe_names_file(), {ds: list(n) for ds, n in v["poe_port_names"].items()})
+    update_dynamic_rrd(_poe_ports_file(), v["poe_ports"])
 
 
 def create_poe_rrd():
@@ -712,6 +1002,59 @@ def graph_defs(name):
               "GPRINT:alll:%7.0lf", "GPRINT:alla:%9.1lf",
               "COMMENT:         ", "GPRINT:allt:%9.0lf\\n"]
         return lines
+    if name == "ikea-on":
+        q = _ikea_rrd("on").replace(":", "\\:")
+        return ["--vertical-label", "devices on", "--lower-limit", "0", "--units-exponent", "0"], [
+            f"DEF:l={q}:lights:AVERAGE", f"DEF:lm={q}:lights:MAX",
+            f"DEF:p={q}:plugs:AVERAGE", f"DEF:pm={q}:plugs:MAX",
+            "VDEF:ll=l,LAST", "VDEF:la=l,AVERAGE", "VDEF:lp=lm,MAXIMUM",
+            "VDEF:pl=p,LAST", "VDEF:pa=p,AVERAGE", "VDEF:pp=pm,MAXIMUM",
+            "COMMENT:             Current   Average      Peak\\n",
+            f"AREA:l{YELLOW}C0:Lights   ",
+            "GPRINT:ll:%7.0lf", "GPRINT:la:%9.1lf", "GPRINT:lp:%9.0lf\\n",
+            f"AREA:p{BLUE}C0:Plugs    :STACK",
+            "GPRINT:pl:%7.0lf", "GPRINT:pa:%9.1lf", "GPRINT:pp:%9.0lf\\n",
+        ]
+    if name.startswith("ikea-"):
+        metric = name[5:]
+        _, _, title, unit, _ = next(m for m in IKEA_METRICS if m[0] == metric)
+        path = _ikea_rrd(metric)
+        q = path.replace(":", "\\:")
+        labels = _ikea_labels()
+        u = unit.replace("%", "%%")
+        fmt = "%7.0lf" if metric in ("co2", "voc") else "%7.1lf"
+        d = ["COMMENT:                          Current   Average       Min       Max\\n"
+             if metric != "power" else
+             "COMMENT:                          Current   Average      Peak    Energy\\n"]
+        sources = _rrd_ds(path)
+        for i, ds in enumerate(sources):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            label = labels.get(ds, ds).replace(":", " ").replace("\\", "/")[:24]
+            d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE",
+                  f"VDEF:{ds}n={ds},MINIMUM", f"VDEF:{ds}p={ds}x,MAXIMUM"]
+            if metric == "power":
+                d += [f"CDEF:{ds}k={ds},3600000,/", f"VDEF:{ds}e={ds}k,TOTAL",
+                      f"AREA:{ds}{col}C0:{label:<24}" + (":STACK" if i else ""),
+                      f"GPRINT:{ds}l:{fmt} {u}", f"GPRINT:{ds}a:{fmt} {u}",
+                      f"GPRINT:{ds}p:{fmt} {u}", f"GPRINT:{ds}e:%6.2lf kWh\\n"]
+            else:
+                d += [f"LINE2:{ds}{col}:{label:<24}",
+                      f"GPRINT:{ds}l:{fmt} {u}", f"GPRINT:{ds}a:{fmt} {u}",
+                      f"GPRINT:{ds}n:{fmt} {u}", f"GPRINT:{ds}p:{fmt} {u}\\n"]
+        if metric == "power" and sources:
+            d += ["CDEF:tot=" + ",".join(sources[:1] + [f"{x},ADDNAN" for x in sources[1:]]),
+                  "CDEF:totk=tot,3600000,/", "VDEF:totl=tot,LAST", "VDEF:tota=tot,AVERAGE",
+                  "VDEF:tote=totk,TOTAL",
+                  f"LINE1.5:tot{DARK}:{'Total':<24}",
+                  f"GPRINT:totl:{fmt} {u}", f"GPRINT:tota:{fmt} {u}",
+                  "COMMENT:           ", "GPRINT:tote:%6.2lf kWh\\n"]
+        opts = ["--vertical-label", unit or title, "--units-exponent", "0"]
+        if metric == "humidity":
+            opts += ["--lower-limit", "0", "--upper-limit", "100", "--rigid"]
+        elif metric != "temperature":
+            opts += ["--lower-limit", "0"]
+        return opts, d
     if name == "latency":
         q = INTERNET_RRD_FILE.replace(":", "\\:")
         return ["--vertical-label", "milliseconds", "--lower-limit", "0", "--units-exponent", "0"], [
@@ -801,7 +1144,7 @@ def draw_due(force):
     now = time.time()
     errors = []
     for period, plabel, seconds, every in PERIODS:
-        for name, label in GRAPHS:
+        for name, label in active_graphs():
             png = os.path.join(WEB_DIR, f"{name}-{period}.png")
             try:
                 age = now - os.path.getmtime(png)
@@ -839,6 +1182,16 @@ footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24
 .status span { font-weight: 600; }
 .status small { color: #6B7280; font-size: 12px; }
 @media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr); } }
+.tw { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #E5E7EB; white-space: nowrap; }
+th { color: #6B7280; font-weight: 600; font-size: 12px; }
+h2 small { color: #6B7280; font-weight: 400; font-size: 12px; }
+td.c4 { white-space: normal; }
+.nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
+@media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
+.on { color: #16A34A; font-weight: 600; }
+.bad { color: #DC2626; font-weight: 600; }
 """
 
 
@@ -890,15 +1243,46 @@ def status_html():
         for name, val, note in tiles) + "</section>"
 
 
+def ikea_html():
+    if not DIRIGERA_HUB.strip():
+        return ""
+    try:
+        with open(os.path.join(_ikea_dir(), "ikea-status.json")) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    rows = []
+    for d in st.get("devices") or []:
+        if not d.get("reachable"):
+            state = '<span class="bad">Offline</span>'
+        elif d.get("on") is True:
+            state = '<span class="on">On</span>'
+        elif d.get("on") is False:
+            state = "Off"
+        else:
+            state = ""
+        bat = d.get("battery")
+        bat = "" if bat is None else (f'<span class="bad">{bat:g}%</span>' if bat <= 15 else f"{bat:g}%")
+        cells = (html.escape(d.get("name", "")), html.escape(d.get("room", "")),
+                 html.escape(d.get("kind", "")), state,
+                 " ".join(f'<span class="nw">{html.escape(r)}</span>' for r in d.get("readings") or []),
+                 bat)
+        rows.append("<tr>" + "".join(f'<td class="c{i}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
+    when = datetime.datetime.fromtimestamp(st.get("time", 0)).strftime("%H:%M")
+    return ('<section><h2>IKEA devices <small>at ' + when + '</small></h2><div class="tw"><table>'
+            '<tr><th class="c0">Device</th><th class="c1">Room</th><th class="c2">Type</th>'
+            '<th class="c3">State</th><th class="c4">Reading</th><th class="c5">Battery</th></tr>' + "".join(rows) + "</table></div></section>")
+
+
 def write_pages(status):
     t = html.escape(TITLE)
-    status_box = status_html()
+    status_box = status_html() + ikea_html()
     for period, plabel, _, _ in PERIODS:
         nav = "".join(
             f'<a href="{"index" if p == "day" else p}.html"{" class=on" if p == period else ""}>{pl}</a>'
             for p, pl, _, _ in PERIODS)
         sections = []
-        for name, label in GRAPHS:
+        for name, label in active_graphs():
             png = f"{name}-{period}.png"
             try:
                 ver = int(os.path.getmtime(os.path.join(WEB_DIR, png)))
@@ -940,6 +1324,7 @@ CONFIG_KEYS = {
     "RRD_FILE": str, "POE_RRD_FILE": str, "FLOWS_RRD_FILE": str,
     "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
+    "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
 
 
@@ -987,6 +1372,10 @@ def print_summary(v):
           + f", latency {v['latency']} ms")
     print("  top apps, last 5 min: " + (", ".join(
         f"{k} {n} MB" for k, n in sorted(apps.items(), key=lambda x: -x[1])[:3]) if apps else na))
+    if "ikea" in v:
+        k = v["ikea"]
+        print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
+                            f"{k['plugs_on']}/{k['plugs']} plugs on, {k['power_w']} W" if k else na))
     print("  blocked flows, last 5 min: " + (", ".join(
         f"{f[k]} {k}" for k in FLOW_RISKS) if f else na))
 
@@ -1009,6 +1398,8 @@ def main():
     g.add_argument("--check", action="store_true", help="like --test, as a short summary (used by the installers)")
     g.add_argument("--graphs", action="store_true", help="redraw all graphs and pages now, no fetch")
     g.add_argument("--fingerprint", metavar="URL", help="print the console's certificate fingerprint")
+    g.add_argument("--pair-dirigera", metavar="HUB",
+                   help="pair with an IKEA DIRIGERA hub (press its button when asked)")
     g.add_argument("--version", action="version", version="unifi-rrd " + VERSION)
     a = ap.parse_args()
 
@@ -1017,6 +1408,9 @@ def main():
             print_fingerprint(a.fingerprint)
             return 0
         load_config()
+        if a.pair_dirigera:
+            pair_dirigera(a.pair_dirigera)
+            return 0
         if a.test or a.check:
             key = read_key()
             v = collect(key)
@@ -1033,6 +1427,15 @@ def main():
             except Fail as e:
                 v["apps_last_5min_mb"] = None
                 print("warning: " + str(e), file=sys.stderr)
+            if DIRIGERA_HUB.strip():
+                try:
+                    ik = collect_ikea()
+                    v["ikea"] = {k: ik[k] for k in ("lights", "lights_on", "plugs", "plugs_on")}
+                    v["ikea"]["devices"] = len(ik["devices"])
+                    v["ikea"]["power_w"] = round(sum(ik["metrics"]["power"].values()), 1)
+                except Fail as e:
+                    v["ikea"] = None
+                    print("warning: " + str(e), file=sys.stderr)
             if a.check:
                 print_summary(v)
             else:
@@ -1087,6 +1490,11 @@ def main():
                 update_apps_rrd(collect_apps(read_key()))
             except Fail as e:
                 problems.append(str(e))
+            if DIRIGERA_HUB.strip():
+                try:
+                    update_ikea_rrds(collect_ikea())
+                except Fail as e:
+                    problems.append(str(e))
 
         problems += draw_due(force=a.graphs)
         write_pages(status)

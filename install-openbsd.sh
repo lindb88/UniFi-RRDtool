@@ -118,6 +118,27 @@ EOF
     echo "Saved $CONF"
 fi
 
+say "     IKEA DIRIGERA hub (optional, read-only)"
+OLD_HUB=$(sed -n 's/^DIRIGERA_HUB *= *//p' "$CONF")
+if grep -q '^DIRIGERA_HUB' "$CONF" && [ "$RECONF" = no ]; then
+    echo "Keeping: ${OLD_HUB:-not used} (run with --reconfigure to change)"
+else
+    ask "IKEA DIRIGERA hub address, or Enter to skip" "$OLD_HUB"
+    HUB=$REPLY
+    PAIR=yes
+    if [ -n "$HUB" ] && [ "$HUB" = "$OLD_HUB" ] && [ -s "$ETC/dirigera.token" ]; then
+        ask "Already paired with $HUB. Pair again? (y/n)" "n"
+        case $REPLY in y|Y|yes|j|J|ja) ;; *) PAIR=no ;; esac
+    fi
+    if [ -z "$HUB" ]; then
+        grep -q '^DIRIGERA_HUB' "$CONF" || echo "DIRIGERA_HUB =" >> "$CONF"
+        echo "Skipped."
+    elif [ "$PAIR" = yes ]; then
+        "$BIN" --pair-dirigera "$HUB" ||
+            echo "Pairing did not work. Try again later with: $BIN --pair-dirigera $HUB"
+    fi
+fi
+
 say "4/6  Testing the connection to the router"
 if ! as_user "$BIN --check"; then
     die "the test failed; fix the problem above, then run: sh $0 --reconfigure"

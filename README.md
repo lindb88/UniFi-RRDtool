@@ -94,6 +94,41 @@ the pages on your LAN, block port 80 from outside in `pf.conf`.
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 `git pull` and running the installer again.
 
+## IKEA DIRIGERA (optional)
+
+If you have an IKEA DIRIGERA hub, the dashboard can also show your IKEA
+devices. It is **read-only**: after pairing, the script only ever sends
+`GET /v1/devices` to the hub. It never switches or changes anything.
+
+The installer asks for the hub's address (press Enter to skip). It then
+pairs: when asked, press the action button on the bottom of the hub and
+then Enter. To pair later, or again:
+
+```
+unifi-rrd.py --pair-dirigera 192.168.1.50      # as root
+```
+
+This saves a token in `/etc/unifi-rrd/dirigera.token` and adds
+`DIRIGERA_HUB`, `DIRIGERA_FINGERPRINT` and `DIRIGERA_TOKEN_FILE` to the
+settings. The hub has a self-signed certificate, so its fingerprint is
+pinned like the router's.
+
+What you get, for the devices you have:
+
+- **IKEA devices table** at the top of each page: every device with its
+  room, type, state (on, off or offline), reading (power, brightness,
+  temperature, humidity, air quality) and battery (red at 15% or less)
+- **IKEA lights and plugs on**: how many are switched on over time
+- **IKEA power**: watts per energy-measuring plug (such as INSPELNING),
+  stacked, with a total line and the kWh used over the period
+- **Temperature**, **Humidity**, **PM2.5**, **CO2** and **VOC index**: one
+  line per sensor (TIMMERFLOTTE, VINDSTYRKA, ALPSTUGA and similar)
+
+Graphs only appear once there is data for them. The hub's API is not an
+official IKEA API (it was worked out by the community), so a hub firmware
+update could change it; the UniFi graphs keep working if that happens. If
+pairing times out, check that your network's MTU is 1500.
+
 ## How it works
 
 - **Data**: one call to the integration API for the sites and clients, and
