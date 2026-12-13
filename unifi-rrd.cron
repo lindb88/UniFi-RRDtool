@@ -1,0 +1,2 @@
+# /etc/cron.d/unifi-rrd
+*/5 * * * * unifi-rrd /usr/local/bin/unifi-rrd.py

@@ -1,0 +1,938 @@
+#!/usr/bin/env python3
+"""unifi-rrd: rrdtool graphs for a UniFi gateway.
+
+Run from cron every 5 minutes. Each run reads the gateway through the UniFi
+Network API (one API key, read-only), stores the values in an RRD file and
+redraws the graphs and the HTML pages that Apache serves.
+
+Graphs: WAN bandwidth (with total data for the period), CPU, memory and
+clients (wired/wireless). Pages: day (index.html), month, quarter, year.
+
+Usage:
+  unifi-rrd.py                    collect, update the RRD, redraw what is due
+  unifi-rrd.py --test             fetch and print the values, write nothing
+  unifi-rrd.py --graphs           redraw every graph and page now, no fetch
+  unifi-rrd.py --fingerprint URL  print the console's certificate fingerprint
+
+Needs only python3 and rrdtool (apt install rrdtool).
+"""
+
+# ---------------------------------------------------------------- settings --
+# These are the defaults. install.sh writes your own settings to
+# /etc/unifi-rrd/unifi-rrd.conf, which overrides them, so you never need to
+# edit this file (and upgrading it keeps your settings).
+
+# The UniFi OS console (Cloud Gateway, Dream Machine, ...).
+CONSOLE = "https://192.168.1.1"
+
+# File holding the API key. Create the key in UniFi Network under
+# Settings > Control Plane > Integrations.
+API_KEY_FILE = "/etc/unifi-rrd/api.key"
+
+# SHA-256 fingerprint of the console's certificate (UniFi uses a self-signed
+# one). Get it with:  unifi-rrd.py --fingerprint https://192.168.1.1
+# Use "system" only if the console has a certificate your system trusts.
+FINGERPRINT = ""
+
+RRD_FILE = "/var/lib/unifi-rrd/router.rrd"
+POE_RRD_FILE = "/var/lib/unifi-rrd/poe.rrd"
+FLOWS_RRD_FILE = "/var/lib/unifi-rrd/flows.rrd"
+INTERNET_RRD_FILE = "/var/lib/unifi-rrd/internet.rrd"
+APPS_RRD_FILE = "/var/lib/unifi-rrd/apps.rrd"
+
+# PoE budget in watts, used only if the switch doesn't report one.
+# 60 for a US-8-60W. Set to None to draw no budget line.
+POE_BUDGET = 60
+WEB_DIR = "/var/www/unifi-rrd"
+TITLE = "Router"
+
+GRAPH_WIDTH = 800
+GRAPH_HEIGHT = 200
+
+# ------------------------------------------------------------ end settings --
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import html
+import http.client
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+
+VERSION = "1.0"
+STEP = 300              # seconds between cron runs
+HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
+TIMEOUT = 15
+MAX_BYTES = 5 << 20
+PAGE_SIZE = 200
+MAX_PAGES = 50
+API = "/proxy/network/integration/v1"
+WAN_PORT = re.compile(r"^wan[0-9]+$")
+
+# name, menu label, seconds shown, seconds between redraws
+PERIODS = [
+    ("day", "Day", 86400, 0),
+    ("month", "Month", 31 * 86400, 1800),
+    ("quarter", "Quarter", 92 * 86400, 7200),
+    ("year", "Year", 365 * 86400, 21600),
+]
+
+GRAPHS = [
+    ("bandwidth", "Bandwidth"),
+    ("cpu", "CPU"),
+    ("memory", "Memory"),
+    ("clients", "Clients"),
+    ("poe", "PoE"),
+    ("flows", "Blocked flows"),
+    ("latency", "Internet latency"),
+    ("availability", "Internet availability"),
+    ("apps", "Top apps"),
+]
+
+
+class Fail(Exception):
+    pass
+
+
+# -------------------------------------------------------------- the API --
+
+def _context(pinned):
+    if pinned:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE  # checked by fingerprint instead
+        return ctx
+    return ssl.create_default_context()
+
+
+def _norm_fp(fp):
+    return re.sub(r"[^0-9a-f]", "", fp.lower())
+
+
+def _fmt_fp(der):
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+def _connect(url, pinned):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise Fail(f"the console address must start with https:// ({url})")
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443,
+                                       context=_context(pinned), timeout=TIMEOUT)
+    try:
+        conn.connect()
+    except (OSError, ssl.SSLError) as e:
+        conn.close()
+        raise Fail(f"cannot connect to {u.hostname}: {e}")
+    return conn
+
+
+def print_fingerprint(url):
+    conn = _connect(url, pinned=True)
+    try:
+        print(_fmt_fp(conn.sock.getpeercert(binary_form=True)))
+    finally:
+        conn.close()
+
+
+def get_json(path, key, post=None):
+    """GET (or, with post, POST as JSON) one path on the console; a new
+    connection each time, so every request goes through the certificate
+    check."""
+    pinned = FINGERPRINT.strip().lower() != "system"
+    if pinned and not _norm_fp(FINGERPRINT):
+        raise Fail("FINGERPRINT is not set; run: unifi-rrd.py --fingerprint " + CONSOLE)
+    conn = _connect(CONSOLE, pinned)
+    try:
+        if pinned:
+            got = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+            if got != _norm_fp(FINGERPRINT):
+                raise Fail("the console's certificate does not match FINGERPRINT "
+                           f"(it is {_fmt_fp(conn.sock.getpeercert(binary_form=True))})")
+        headers = {
+            "X-API-KEY": key,
+            "Accept": "application/json",
+            "User-Agent": "unifi-rrd/" + VERSION,
+        }
+        data = None
+        if post is not None:
+            data = json.dumps(post).encode()
+            headers["Content-Type"] = "application/json"
+        conn.request("POST" if post is not None else "GET", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read(MAX_BYTES + 1)
+    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+        raise Fail(f"request to the console failed: {e}")
+    finally:
+        conn.close()
+    if resp.status in (401, 403):
+        raise Fail(f"the console refused the API key (HTTP {resp.status})")
+    if resp.status == 404:
+        raise Fail(f"not found on the console (HTTP 404): {path.split('?')[0]}; "
+                   "check CONSOLE and update UniFi Network")
+    if resp.status != 200:
+        raise Fail(f"HTTP {resp.status} from the console for {path.split('?')[0]}")
+    if len(body) > MAX_BYTES:
+        raise Fail("answer from the console is too large")
+    try:
+        return json.loads(body)
+    except ValueError:
+        raise Fail("the console did not answer with JSON")
+
+
+def get_all(path, key):
+    """Read every page of an integration API list."""
+    items, offset = [], 0
+    for _ in range(MAX_PAGES):
+        page = get_json(f"{path}?offset={offset}&limit={PAGE_SIZE}", key)
+        data = page.get("data") or []
+        items.extend(data)
+        offset += len(data)
+        if not data or offset >= int(page.get("totalCount") or 0):
+            break
+    return items
+
+
+def num(v):
+    """A number from the API (they sometimes arrive as strings), or None."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None  # NaN -> None
+
+
+def collect(key):
+    """Return the current values as a dict; a value is None if unknown."""
+    v = dict(rx=None, tx=None, cpu=None, mem_used=None, mem_total=None,
+             wired=0, wireless=0, uptime=None, gateways=0,
+             poe=None, poe_budget=None, switches=0,
+             latency=None, internet_up=None, drops=None)
+
+    sites = get_all(API + "/sites", key)
+    if not sites:
+        raise Fail("the console lists no sites")
+    refs = []
+    for site in sites:
+        refs.append(site.get("internalReference") or "default")
+        sid = urllib.parse.quote(str(site.get("id", "")), safe="")
+        for c in get_all(f"{API}/sites/{sid}/clients", key):
+            t = str(c.get("type", "")).upper()
+            if t == "WIRED":
+                v["wired"] += 1
+            elif t == "WIRELESS":
+                v["wireless"] += 1
+
+    # Internet health: latency, up/down and connection drops.
+    for ref in refs:
+        try:
+            h = get_json(f"/proxy/network/api/s/{urllib.parse.quote(ref, safe='')}/stat/health", key)
+        except Fail:
+            continue  # the other graphs still get their data
+        for sub in h.get("data") or []:
+            if sub.get("subsystem") != "www":
+                continue
+            status = str(sub.get("status", "")).lower()
+            if status in ("ok", "warning"):
+                v["internet_up"] = 100
+                if v["latency"] is None:
+                    v["latency"] = num(sub.get("latency"))
+            elif status and v["internet_up"] is None:
+                v["internet_up"] = 0
+            d = num(sub.get("drops"))
+            if d is not None:
+                v["drops"] = (v["drops"] or 0) + d
+
+    rx = tx = 0
+    for ref in refs:
+        d = get_json(f"/proxy/network/api/s/{urllib.parse.quote(ref, safe='')}/stat/device", key)
+        meta = d.get("meta") or {}
+        if meta.get("rc") != "ok":
+            raise Fail("device list refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
+        for dev in d.get("data") or []:
+            # PoE: switches list per-port watts in port_table.
+            poe_ports = [num(p.get("poe_power")) for p in dev.get("port_table") or []
+                         if isinstance(p, dict) and p.get("port_poe")]
+            poe_ports = [w for w in poe_ports if w is not None]
+            if poe_ports and dev.get("type") != "uap":
+                v["switches"] += 1
+                v["poe"] = (v["poe"] or 0) + sum(poe_ports)
+                budget = num(dev.get("total_max_power"))
+                if budget:
+                    v["poe_budget"] = (v["poe_budget"] or 0) + budget
+
+            ports = [p for k, p in dev.items()
+                     if WAN_PORT.match(k) and isinstance(p, dict)
+                     and num(p.get("rx_bytes")) is not None and num(p.get("tx_bytes")) is not None]
+            if not ports:
+                continue  # not a gateway, or no WAN in use
+            v["gateways"] += 1
+            rx += sum(int(num(p["rx_bytes"])) for p in ports)
+            tx += sum(int(num(p["tx_bytes"])) for p in ports)
+
+            ss = dev.get("system-stats") or {}
+            sysst = dev.get("sys_stats") or {}
+            if v["cpu"] is None:
+                v["cpu"] = num(ss.get("cpu"))
+            if v["mem_total"] is None:
+                total = num(sysst.get("mem_total"))
+                pct = num(ss.get("mem"))
+                used = num(sysst.get("mem_used"))
+                if total:
+                    v["mem_total"] = total
+                    # The percentage is what the UniFi UI shows; prefer it.
+                    v["mem_used"] = total * pct / 100 if pct is not None else used
+            if v["uptime"] is None:
+                v["uptime"] = num(dev.get("uptime"))
+
+    if v["gateways"]:
+        v["rx"], v["tx"] = rx, tx
+    if v["switches"] and v["poe_budget"] is None and POE_BUDGET:
+        v["poe_budget"] = float(POE_BUDGET)
+    return v
+
+
+FLOW_RISKS = ("low", "medium", "high")   # the levels the console accepts
+FLOW_DELAY = 60          # seconds; flows still being logged are counted next run
+FLOW_MAX_WINDOW = 3600   # never count more than an hour at once
+
+
+def _flows_state_file():
+    return os.path.join(os.path.dirname(FLOWS_RRD_FILE), "flows.state")
+
+
+def collect_flows(key, sites=None, commit=True):
+    """Count the blocked flows per risk level logged since the last run.
+    Returns {"low": n, "medium": n, "high": n, "total": n, "seconds": s},
+    or None if the last run was too recent to count a useful window."""
+    now = int(time.time()) - FLOW_DELAY
+    start = None
+    try:
+        with open(_flows_state_file()) as fh:
+            start = int(json.load(fh)["to"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if start is None or not (now - FLOW_MAX_WINDOW <= start <= now):
+        start = now - STEP
+    if commit and now - start < STEP // 2:
+        return None  # run too soon after the last one; count it next time
+    if sites is None:
+        sites = [s.get("internalReference") or "default" for s in get_all(API + "/sites", key)]
+
+    counts = {r: 0 for r in FLOW_RISKS}
+    for site in sites:
+        path = f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic-flows"
+        for risk in FLOW_RISKS:
+            try:
+                ans = get_json(path, key, post={
+                    "timestampFrom": start * 1000, "timestampTo": now * 1000,
+                    "pageNumber": 0, "pageSize": 1, "risk": [risk],
+                })
+            except Fail as e:
+                raise Fail(f"flows: {e}")
+            n = ans.get("total_element_count") if isinstance(ans, dict) else None
+            if not isinstance(n, int):
+                raise Fail("flows: unexpected answer from the console")
+            counts[risk] += n
+
+    if commit:
+        tmp = _flows_state_file() + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"to": now}, fh)
+        os.replace(tmp, _flows_state_file())
+    counts["total"] = sum(counts[r] for r in FLOW_RISKS)
+    counts["seconds"] = now - start
+    return counts
+
+
+# Traffic per app (UniFi's Traffic Identification), grouped by category.
+# The category numbers and names are the ones the UniFi Network UI uses.
+APP_GROUPS = [
+    # ds name, label, colour, category numbers
+    ("streaming", "Streaming", "#DC2626", {4}),
+    ("web", "Web", "#2563EB", {13}),
+    ("social", "Social", "#DB2777", {24}),
+    ("games", "Games", "#9333EA", {8}),
+    ("calls", "Calls & messaging", "#16A34A", {0, 6, 15}),
+    ("files", "File transfer/P2P", "#CA8A04", {1, 3}),
+    ("protocols", "Network protocols", "#0891B2", {18, 19, 20}),
+    ("unknown", "Unknown", "#9CA3AF", {255}),
+    ("other", "Other", "#4B5563", None),   # everything else
+]
+APP_BUCKET = 300          # the console counts traffic in 5-minute buckets
+APP_MAX_BUCKETS = 12      # catch up at most an hour after a gap
+
+
+def _apps_state_file():
+    return os.path.join(os.path.dirname(APPS_RRD_FILE), "apps.state")
+
+
+def _app_group(cat):
+    for name, _, _, cats in APP_GROUPS:
+        if cats is not None and cat in cats:
+            return name
+    return "other"
+
+
+def collect_apps(key, sites=None, commit=True):
+    """Bytes per app group for each finished 5-minute bucket not counted yet.
+    Returns a list of (bucket end, {group: bytes}), oldest first."""
+    # The newest bucket may still be filling; count up to the one before it.
+    last_done = (int(time.time()) // APP_BUCKET) * APP_BUCKET - APP_BUCKET
+    first = None
+    try:
+        with open(_apps_state_file()) as fh:
+            first = int(json.load(fh)["done"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if (not commit or first is None
+            or not (last_done - APP_MAX_BUCKETS * APP_BUCKET <= first <= last_done)):
+        first = last_done - APP_BUCKET  # --test always shows the newest finished bucket
+    if sites is None:
+        sites = [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
+
+    out = []
+    end = first + APP_BUCKET
+    while end <= last_done:
+        groups = {g[0]: 0 for g in APP_GROUPS}
+        for site in sites:
+            path = (f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic"
+                    f"?start={(end - APP_BUCKET) * 1000}&end={end * 1000 - 1}&includeUnidentified=true")
+            try:
+                ans = get_json(path, key)
+            except Fail as e:
+                raise Fail(f"top apps: {e}")
+            for app in (ans.get("total_usage_by_app") or []) if isinstance(ans, dict) else []:
+                b = num(app.get("total_bytes"))
+                if b is None:
+                    b = (num(app.get("bytes_received")) or 0) + (num(app.get("bytes_transmitted")) or 0)
+                cat = app.get("category")
+                groups[_app_group(int(cat) if isinstance(cat, (int, float)) else -1)] += b
+        out.append((end, groups))
+        end += APP_BUCKET
+
+    if commit and out:
+        tmp = _apps_state_file() + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"done": out[-1][0]}, fh)
+        os.replace(tmp, _apps_state_file())
+    return out
+
+
+# -------------------------------------------------------------- rrdtool --
+
+def rrdtool(*args):
+    try:
+        r = subprocess.run(["rrdtool", *map(str, args)], capture_output=True,
+                           text=True, timeout=120)
+    except FileNotFoundError:
+        raise Fail("rrdtool is not installed (apt install rrdtool)")
+    if r.returncode != 0:
+        raise Fail(f"rrdtool {args[0]} failed: {(r.stderr or r.stdout).strip()}")
+
+
+def _rras():
+    rra = []
+    for cf in ("AVERAGE", "MAX"):
+        rra += [
+            f"RRA:{cf}:0.5:1:600",     # 5 min for ~2 days      (day)
+            f"RRA:{cf}:0.5:6:1700",    # 30 min for ~35 days    (month)
+            f"RRA:{cf}:0.5:24:1200",   # 2 h for ~100 days      (quarter)
+            f"RRA:{cf}:0.5:288:800",   # 1 day for ~2 years     (year)
+        ]
+    return rra
+
+
+def create_poe_rrd():
+    rrdtool("create", POE_RRD_FILE, "--step", STEP, "--no-overwrite",
+            f"DS:poe:GAUGE:{HEARTBEAT}:0:U",         # watts in use, all PoE ports
+            f"DS:poe_budget:GAUGE:{HEARTBEAT}:0:U",  # the switch's PoE budget
+            *_rras())
+
+
+def create_flows_rrd():
+    rrdtool("create", FLOWS_RRD_FILE, "--step", STEP, "--no-overwrite",
+            # blocked flows per 5 minutes, by risk level
+            *[f"DS:{r}:GAUGE:{HEARTBEAT}:0:U" for r in FLOW_RISKS],
+            *_rras())
+
+
+def update_flows_rrd(c):
+    if c is None:
+        return
+    # Scale to a 5-minute count, in case a run was late or a window was short.
+    k = STEP / c["seconds"] if c["seconds"] > 0 else 1
+    rrdtool("update", FLOWS_RRD_FILE,
+            "N:" + ":".join(f"{c[r] * k:.2f}" for r in FLOW_RISKS))
+
+
+def create_internet_rrd():
+    rrdtool("create", INTERNET_RRD_FILE, "--step", STEP, "--no-overwrite",
+            f"DS:latency:GAUGE:{HEARTBEAT}:0:U",  # ms
+            f"DS:up:GAUGE:{HEARTBEAT}:0:100",     # 100 = internet up, 0 = down
+            f"DS:drops:DERIVE:{HEARTBEAT}:0:U",   # UniFi's connection-drop counter
+            *_rras())
+
+
+def update_internet_rrd(v):
+    f = lambda x: "U" if x is None else f"{x:.2f}"
+    rrdtool("update", INTERNET_RRD_FILE,
+            f"N:{f(v['latency'])}:{f(v['internet_up'])}:{'U' if v['drops'] is None else int(v['drops'])}")
+
+
+def create_apps_rrd():
+    rrdtool("create", APPS_RRD_FILE, "--step", APP_BUCKET, "--no-overwrite",
+            "--start", str(int(time.time()) - 2 * 3600),
+            # bytes per second, averaged over each 5-minute bucket
+            *[f"DS:{g[0]}:GAUGE:{2 * APP_BUCKET}:0:U" for g in APP_GROUPS],
+            *_rras())
+
+
+def update_apps_rrd(buckets):
+    if not buckets:
+        return
+    rows = [f"{end}:" + ":".join(f"{groups[g[0]] / APP_BUCKET:.2f}" for g in APP_GROUPS)
+            for end, groups in buckets]
+    rrdtool("update", APPS_RRD_FILE, "--skip-past-updates", *rows)
+
+
+def create_rrd():
+    os.makedirs(os.path.dirname(RRD_FILE), exist_ok=True)
+    ds = [
+        f"DS:rx:DERIVE:{HEARTBEAT}:0:U",      # WAN bytes received (counter)
+        f"DS:tx:DERIVE:{HEARTBEAT}:0:U",      # WAN bytes sent (counter)
+        f"DS:cpu:GAUGE:{HEARTBEAT}:0:100",
+        f"DS:mem_used:GAUGE:{HEARTBEAT}:0:U",
+        f"DS:mem_total:GAUGE:{HEARTBEAT}:0:U",
+        f"DS:wired:GAUGE:{HEARTBEAT}:0:U",
+        f"DS:wireless:GAUGE:{HEARTBEAT}:0:U",
+    ]
+    rrdtool("create", RRD_FILE, "--step", STEP, "--no-overwrite", *ds, *_rras())
+
+
+def update_rrd(v):
+    def f(x, integer=False):
+        if x is None:
+            return "U"
+        return str(int(x)) if integer else f"{x:.2f}"
+    values = ":".join([
+        f(v["rx"], True), f(v["tx"], True), f(v["cpu"]),
+        f(v["mem_used"], True), f(v["mem_total"], True),
+        str(v["wired"]), str(v["wireless"]),
+    ])
+    rrdtool("update", RRD_FILE, "N:" + values)
+    rrdtool("update", POE_RRD_FILE, f"N:{f(v['poe'])}:{f(v['poe_budget'])}")
+
+
+# ---------------------------------------------------------------- graphs --
+
+COLORS = [
+    "--color", "BACK#FFFFFF", "--color", "CANVAS#FFFFFF",
+    "--color", "SHADEA#FFFFFF", "--color", "SHADEB#FFFFFF",
+    "--color", "GRID#E5E7EB", "--color", "MGRID#D1D5DB",
+    "--color", "FONT#374151", "--color", "AXIS#9CA3AF",
+    "--color", "FRAME#FFFFFF", "--color", "ARROW#9CA3AF",
+]
+
+BLUE, ORANGE, GREEN, PURPLE, GREY = "#2563EB", "#EA580C", "#16A34A", "#9333EA", "#6B7280"
+YELLOW = "#CA8A04"
+RED, DARK = "#DC2626", "#111827"
+
+
+def graph_defs(name):
+    r = RRD_FILE.replace(":", "\\:")
+    if name == "bandwidth":
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], [
+            f"DEF:rx={r}:rx:AVERAGE", f"DEF:tx={r}:tx:AVERAGE",
+            f"DEF:rxm={r}:rx:MAX", f"DEF:txm={r}:tx:MAX",
+            "CDEF:rxb=rx,8,*", "CDEF:txb=tx,8,*",
+            "CDEF:rxmb=rxm,8,*", "CDEF:txmb=txm,8,*",
+            # bytes/s divided by 1e9, summed over time by TOTAL = GB
+            "CDEF:rxg=rx,1000000000,/", "CDEF:txg=tx,1000000000,/",
+            "CDEF:allg=rxg,txg,ADDNAN",
+            "VDEF:rxl=rxb,LAST", "VDEF:rxa=rxb,AVERAGE", "VDEF:rxp=rxmb,MAXIMUM", "VDEF:rxt=rxg,TOTAL",
+            "VDEF:txl=txb,LAST", "VDEF:txa=txb,AVERAGE", "VDEF:txp=txmb,MAXIMUM", "VDEF:txt=txg,TOTAL",
+            "VDEF:allt=allg,TOTAL",
+            "COMMENT:            Current      Average         Peak        Total\\n",
+            f"AREA:rxb{BLUE}80:Download",
+            "GPRINT:rxl:%7.2lf %sb/s", "GPRINT:rxa:%7.2lf %sb/s",
+            "GPRINT:rxp:%7.2lf %sb/s", "GPRINT:rxt:%8.2lf GB\\n",
+            f"LINE1.5:txb{ORANGE}:Upload  ",
+            "GPRINT:txl:%7.2lf %sb/s", "GPRINT:txa:%7.2lf %sb/s",
+            "GPRINT:txp:%7.2lf %sb/s", "GPRINT:txt:%8.2lf GB\\n",
+            "COMMENT:\\s",
+            "GPRINT:allt:Total data, download + upload\\: %.2lf GB\\r",
+        ]
+    if name == "cpu":
+        return ["--vertical-label", "percent", "--lower-limit", "0",
+                "--upper-limit", "100", "--rigid"], [
+            f"DEF:c={r}:cpu:AVERAGE", f"DEF:cm={r}:cpu:MAX",
+            "VDEF:cl=c,LAST", "VDEF:ca=c,AVERAGE", "VDEF:cp=cm,MAXIMUM",
+            "COMMENT:          Current   Average      Peak\\n",
+            f"AREA:c{GREEN}80:CPU   ",
+            "GPRINT:cl:%7.1lf%%", "GPRINT:ca:%7.1lf%%", "GPRINT:cp:%7.1lf%%\\n",
+        ]
+    if name == "memory":
+        return ["--vertical-label", "bytes", "--base", "1024", "--lower-limit", "0"], [
+            f"DEF:u={r}:mem_used:AVERAGE", f"DEF:um={r}:mem_used:MAX",
+            f"DEF:t={r}:mem_total:AVERAGE",
+            "CDEF:pct=u,t,/,100,*",
+            "VDEF:ul=u,LAST", "VDEF:ua=u,AVERAGE", "VDEF:up=um,MAXIMUM",
+            "VDEF:tl=t,LAST", "VDEF:pl=pct,LAST",
+            "COMMENT:           Current      Average         Peak\\n",
+            f"AREA:u{PURPLE}80:Used  ",
+            "GPRINT:ul:%7.1lf %sB", "GPRINT:ua:%7.1lf %sB", "GPRINT:up:%7.1lf %sB",
+            "GPRINT:pl:   (%.1lf%% now)\\n",
+            f"LINE1.5:t{GREY}:Total ",
+            "GPRINT:tl:%7.1lf %sB\\n",
+        ]
+    if name == "clients":
+        return ["--vertical-label", "clients", "--lower-limit", "0", "--units-exponent", "0"], [
+            f"DEF:w={r}:wired:AVERAGE", f"DEF:wm={r}:wired:MAX",
+            f"DEF:l={r}:wireless:AVERAGE", f"DEF:lm={r}:wireless:MAX",
+            "CDEF:all=w,l,ADDNAN", "CDEF:allm=wm,lm,ADDNAN",
+            "VDEF:wl=w,LAST", "VDEF:wa=w,AVERAGE", "VDEF:wp=wm,MAXIMUM",
+            "VDEF:ll=l,LAST", "VDEF:la=l,AVERAGE", "VDEF:lp=lm,MAXIMUM",
+            "VDEF:al=all,LAST", "VDEF:aa=all,AVERAGE", "VDEF:ap=allm,MAXIMUM",
+            "COMMENT:             Current   Average      Peak\\n",
+            f"AREA:w{BLUE}B0:Wired    ",
+            "GPRINT:wl:%7.0lf", "GPRINT:wa:%9.1lf", "GPRINT:wp:%9.0lf\\n",
+            f"AREA:l{GREEN}B0:Wireless :STACK",
+            "GPRINT:ll:%7.0lf", "GPRINT:la:%9.1lf", "GPRINT:lp:%9.0lf\\n",
+            "COMMENT:All       ",
+            "GPRINT:al:%7.0lf", "GPRINT:aa:%9.1lf", "GPRINT:ap:%9.0lf\\n",
+        ]
+    if name == "flows":
+        q = FLOWS_RRD_FILE.replace(":", "\\:")
+        lines = ["--vertical-label", "flows per 5 min", "--lower-limit", "0", "--units-exponent", "0"], []
+        d = lines[1]
+        for r in FLOW_RISKS:
+            d += [f"DEF:{r}={q}:{r}:AVERAGE", f"DEF:{r}m={q}:{r}:MAX",
+                  # per-5-min counts / 300 = per second; TOTAL over the period = count
+                  f"CDEF:{r}s={r},300,/",
+                  f"VDEF:{r}l={r},LAST", f"VDEF:{r}a={r},AVERAGE",
+                  f"VDEF:{r}p={r}m,MAXIMUM", f"VDEF:{r}t={r}s,TOTAL"]
+        d += ["CDEF:all=low,medium,ADDNAN,high,ADDNAN", "CDEF:alls=all,300,/",
+              "VDEF:alll=all,LAST", "VDEF:alla=all,AVERAGE", "VDEF:allt=alls,TOTAL",
+              "COMMENT:             Current   Average      Peak     Total\\n"]
+        style = {"low": (GREEN, "Low     "), "medium": (ORANGE, "Medium  "), "high": (RED, "High    ")}
+        for i, r in enumerate(FLOW_RISKS):
+            col, label = style[r]
+            d += [f"AREA:{r}{col}B0:{label}" + (":STACK" if i else ""),
+                  f"GPRINT:{r}l:%7.0lf", f"GPRINT:{r}a:%9.1lf",
+                  f"GPRINT:{r}p:%9.0lf", f"GPRINT:{r}t:%9.0lf\\n"]
+        d += [f"LINE1.5:all{DARK}:Total   ",
+              "GPRINT:alll:%7.0lf", "GPRINT:alla:%9.1lf",
+              "COMMENT:         ", "GPRINT:allt:%9.0lf\\n"]
+        return lines
+    if name == "latency":
+        q = INTERNET_RRD_FILE.replace(":", "\\:")
+        return ["--vertical-label", "milliseconds", "--lower-limit", "0", "--units-exponent", "0"], [
+            f"DEF:l={q}:latency:AVERAGE", f"DEF:lm={q}:latency:MAX",
+            "VDEF:ll=l,LAST", "VDEF:la=l,AVERAGE", "VDEF:lp=lm,MAXIMUM",
+            "COMMENT:             Current   Average      Peak\\n",
+            f"LINE1.5:l{BLUE}:Latency  ",
+            "GPRINT:ll:%6.0lf ms", "GPRINT:la:%6.1lf ms", "GPRINT:lp:%6.0lf ms\\n",
+        ]
+    if name == "availability":
+        q = INTERNET_RRD_FILE.replace(":", "\\:")
+        return ["--vertical-label", "percent", "--lower-limit", "0",
+                "--upper-limit", "100", "--rigid"], [
+            f"DEF:u={q}:up:AVERAGE", f"DEF:d={q}:drops:AVERAGE",
+            "CDEF:down=u,UN,UNKN,100,u,-,IF",
+            "VDEF:ua=u,AVERAGE", "VDEF:dt=d,TOTAL",
+            f"AREA:u{GREEN}B0:Internet up",
+            f"AREA:down{RED}D0:Down:STACK",
+            "COMMENT:\\n",
+            "GPRINT:ua:Availability\\: %.2lf%%",
+            "GPRINT:dt:    Connection drops\\: %.0lf\\n",
+        ]
+    if name == "apps":
+        q = APPS_RRD_FILE.replace(":", "\\:")
+        d = []
+        for g, _, _, _ in APP_GROUPS:
+            d += [f"DEF:{g}={q}:{g}:AVERAGE",
+                  f"CDEF:{g}b={g},8,*",                 # bits/s
+                  f"CDEF:{g}g={g},1000000000,/",        # GB/s; TOTAL = GB
+                  f"VDEF:{g}a={g}b,AVERAGE", f"VDEF:{g}t={g}g,TOTAL"]
+        d.append("COMMENT:                       Average        Total\\n")
+        for i, (g, label, col, _) in enumerate(APP_GROUPS):
+            d += [f"AREA:{g}b{col}C0:{label:<18}" + (":STACK" if i else ""),
+                  f"GPRINT:{g}a:%7.2lf %sb/s", f"GPRINT:{g}t:%8.2lf GB\\n"]
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
+    if name == "poe":
+        q = POE_RRD_FILE.replace(":", "\\:")
+        return ["--vertical-label", "watts", "--lower-limit", "0", "--units-exponent", "0"], [
+            f"DEF:p={q}:poe:AVERAGE", f"DEF:pm={q}:poe:MAX",
+            f"DEF:b={q}:poe_budget:AVERAGE",
+            # watts / 1000 = kW; summed over seconds by TOTAL = kWs; / 3600 = kWh
+            "CDEF:pk=p,3600000,/",
+            "VDEF:pl=p,LAST", "VDEF:pa=p,AVERAGE", "VDEF:pp=pm,MAXIMUM",
+            "VDEF:pe=pk,TOTAL", "VDEF:bl=b,LAST",
+            "COMMENT:            Current   Average      Peak\\n",
+            f"AREA:p{YELLOW}A0:PoE used ",
+            "GPRINT:pl:%7.1lf W", "GPRINT:pa:%7.1lf W", "GPRINT:pp:%7.1lf W\\n",
+            f"LINE1.5:b{GREY}:Budget   :dashes",
+            "GPRINT:bl:%7.1lf W\\n",
+            "COMMENT:\\s",
+            "GPRINT:pe:Energy used by PoE devices\\: %.2lf kWh\\r",
+        ]
+    raise ValueError(name)
+
+
+def draw(name, label, period, period_label, seconds):
+    out = os.path.join(WEB_DIR, f"{name}-{period}.png")
+    tmp = out + ".tmp"
+    opts, defs = graph_defs(name)
+    rrdtool("graph", tmp, "--imgformat", "PNG",
+            "--start", f"end-{seconds}", "--end", "now",
+            "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
+            "--title", f"{TITLE} {label}, last {period_label.lower()}",
+            "--slope-mode", "--border", "0",
+            "--font", "DEFAULT:8:DejaVu Sans Mono",
+            *COLORS, *opts, *defs)
+    os.replace(tmp, out)
+
+
+def draw_due(force):
+    os.makedirs(WEB_DIR, exist_ok=True)
+    now = time.time()
+    errors = []
+    for period, plabel, seconds, every in PERIODS:
+        for name, label in GRAPHS:
+            png = os.path.join(WEB_DIR, f"{name}-{period}.png")
+            try:
+                age = now - os.path.getmtime(png)
+            except OSError:
+                age = None
+            if force or age is None or age >= every - 30:
+                try:
+                    draw(name, label, period, plabel, seconds)
+                except Fail as e:
+                    errors.append(str(e))
+    return errors
+
+
+# ----------------------------------------------------------------- pages --
+
+CSS = """
+:root { color-scheme: light; }
+body { font: 15px/1.4 system-ui, sans-serif; margin: 0; background: #F3F4F6; color: #111827; }
+header { background: #111827; color: #F9FAFB; padding: 14px 20px; display: flex;
+         flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+nav { display: flex; gap: 4px; }
+nav a { color: #D1D5DB; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
+nav a:hover { background: #374151; color: #fff; }
+nav a.on { background: #2563EB; color: #fff; }
+main { max-width: 920px; margin: 0 auto; padding: 16px; }
+section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
+          box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+section h2 { font-size: 15px; margin: 2px 4px 8px; font-weight: 600; }
+img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24px; }
+"""
+
+
+def fmt_uptime(sec):
+    if sec is None:
+        return None
+    sec = int(sec)
+    d, sec = divmod(sec, 86400)
+    h, sec = divmod(sec, 3600)
+    m = sec // 60
+    return f"{d}d {h}h {m}m" if d else f"{h}h {m}m"
+
+
+def write_pages(status):
+    t = html.escape(TITLE)
+    for period, plabel, _, _ in PERIODS:
+        nav = "".join(
+            f'<a href="{"index" if p == "day" else p}.html"{" class=on" if p == period else ""}>{pl}</a>'
+            for p, pl, _, _ in PERIODS)
+        sections = []
+        for name, label in GRAPHS:
+            png = f"{name}-{period}.png"
+            try:
+                ver = int(os.path.getmtime(os.path.join(WEB_DIR, png)))
+            except OSError:
+                ver = 0
+            sections.append(
+                f'<section><h2>{label}</h2>'
+                f'<img src="{png}?v={ver}" alt="{label}, last {plabel.lower()}"></section>')
+        page = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{STEP}">
+<title>{t}: {plabel}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<header><h1>{t}</h1><nav>{nav}</nav></header>
+<main>
+{chr(10).join(sections)}
+</main>
+<footer>{html.escape(status)}</footer>
+</body>
+</html>
+"""
+        out = os.path.join(WEB_DIR, ("index" if period == "day" else period) + ".html")
+        with open(out + ".tmp", "w") as fh:
+            fh.write(page)
+        os.replace(out + ".tmp", out)
+
+
+# ------------------------------------------------------------------ main --
+
+CONFIG_FILE = os.environ.get("UNIFI_RRD_CONF", "/etc/unifi-rrd/unifi-rrd.conf")
+CONFIG_KEYS = {
+    "CONSOLE": str, "API_KEY_FILE": str, "FINGERPRINT": str,
+    "RRD_FILE": str, "POE_RRD_FILE": str, "FLOWS_RRD_FILE": str,
+    "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
+    "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
+}
+
+
+def load_config():
+    """Read KEY = value lines from CONFIG_FILE, if it exists."""
+    try:
+        fh = open(CONFIG_FILE)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise Fail(f"cannot read {CONFIG_FILE}: {e}")
+    with fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, val = line.partition("=")
+            key, val = key.strip(), val.strip().strip('"\'')
+            if not sep or key not in CONFIG_KEYS:
+                raise Fail(f"{CONFIG_FILE} line {n}: unknown setting {key!r}")
+            if CONFIG_KEYS[key] is int:
+                if key == "POE_BUDGET" and val.lower() in ("", "none", "0"):
+                    globals()[key] = None
+                    continue
+                try:
+                    val = int(val)
+                except ValueError:
+                    raise Fail(f"{CONFIG_FILE} line {n}: {key} must be a number")
+            globals()[key] = val
+
+
+def read_key():
+    try:
+        with open(API_KEY_FILE) as fh:
+            key = fh.read().strip()
+    except OSError as e:
+        raise Fail(f"cannot read the API key: {e}")
+    if not key:
+        raise Fail(f"the API key file {API_KEY_FILE} is empty")
+    return key
+
+
+def main():
+    ap = argparse.ArgumentParser(description="rrdtool graphs for a UniFi gateway")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--test", action="store_true", help="fetch and print the values, write nothing")
+    g.add_argument("--graphs", action="store_true", help="redraw all graphs and pages now, no fetch")
+    g.add_argument("--fingerprint", metavar="URL", help="print the console's certificate fingerprint")
+    g.add_argument("--version", action="version", version="unifi-rrd " + VERSION)
+    a = ap.parse_args()
+
+    try:
+        if a.fingerprint:
+            print_fingerprint(a.fingerprint)
+            return 0
+        load_config()
+        if a.test:
+            key = read_key()
+            v = collect(key)
+            try:
+                c = collect_flows(key, commit=False)
+                v["flows_last_5min"] = {r: c[r] for r in FLOW_RISKS + ("total",)}
+            except Fail as e:
+                v["flows_last_5min"] = None
+                print("warning: " + str(e), file=sys.stderr)
+            try:
+                b = collect_apps(key, commit=False)
+                v["apps_last_5min_mb"] = ({g: round(n / 1e6, 1) for g, n in b[-1][1].items()}
+                                          if b else None)
+            except Fail as e:
+                v["apps_last_5min_mb"] = None
+                print("warning: " + str(e), file=sys.stderr)
+            print(json.dumps(v, indent=2))
+            if not v["gateways"]:
+                print("warning: no gateway with WAN counters found", file=sys.stderr)
+            return 0
+
+        if not shutil.which("rrdtool"):
+            raise Fail("rrdtool is not installed (apt install rrdtool)")
+        os.makedirs(os.path.dirname(RRD_FILE), exist_ok=True)
+        lock = open(RRD_FILE + ".lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("unifi-rrd: another run is still busy; skipping", file=sys.stderr)
+            return 0
+
+        if not os.path.exists(RRD_FILE):
+            create_rrd()
+        if not os.path.exists(POE_RRD_FILE):
+            create_poe_rrd()
+        if not os.path.exists(FLOWS_RRD_FILE):
+            create_flows_rrd()
+        if not os.path.exists(INTERNET_RRD_FILE):
+            create_internet_rrd()
+        if not os.path.exists(APPS_RRD_FILE):
+            create_apps_rrd()
+
+        problems = []
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        status = f"Updated {stamp}" if not a.graphs else f"Graphs redrawn {stamp}"
+        if not a.graphs:
+            try:
+                v = collect(read_key())
+                update_rrd(v)
+                update_internet_rrd(v)
+                if not v["gateways"]:
+                    problems.append("no gateway with WAN counters found")
+                up = fmt_uptime(v["uptime"])
+                if up:
+                    status += f" · gateway up {up}"
+            except Fail as e:
+                problems.append(str(e))
+                status = f"Last poll failed at {stamp}: {e}"
+            try:
+                update_flows_rrd(collect_flows(read_key()))
+            except Fail as e:
+                problems.append(str(e))
+            try:
+                update_apps_rrd(collect_apps(read_key()))
+            except Fail as e:
+                problems.append(str(e))
+
+        problems += draw_due(force=a.graphs)
+        write_pages(status)
+        for p in problems:
+            print("unifi-rrd: " + p, file=sys.stderr)
+        return 1 if problems else 0
+    except Fail as e:
+        print("unifi-rrd: " + str(e), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
