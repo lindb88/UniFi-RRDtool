@@ -9,6 +9,9 @@ draws nine graphs:
 
 - **Bandwidth**: WAN download and upload in bits/s, with current, average
   and peak, and the total data (GB) for the period shown
+- **Access points**: traffic through each UniFi access point in bits/s,
+  stacked, with current, average, peak and total GB per AP for the period.
+  Labelled with the AP names from UniFi; a new AP is added automatically.
 - **CPU**: total CPU usage in %
 - **Memory**: used vs total
 - **Clients**: wired and wireless, stacked
@@ -145,6 +148,9 @@ pairing times out, check that your network's MTU is 1500.
 - **PoE** is kept in its own file, `/var/lib/unifi-rrd/poe.rrd`, with the
   same steps. The budget comes from the switch; if it reports none,
   `POE_BUDGET` at the top of the script (60 W) is used.
+- **Access points** are kept in `aps.rrd` (one byte counter per AP, as
+  `DERIVE`, so an AP reboot leaves a gap, not a spike), names in
+  `ap-names.json`.
 - **PoE per port** is kept in `poe-ports.rrd`, with the port names in
   `poe-ports.json`. A port that starts giving PoE later is added to the
   file automatically (`rrdtool tune`).

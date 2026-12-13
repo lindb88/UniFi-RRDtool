@@ -98,6 +98,7 @@ PERIODS = [
 
 GRAPHS = [
     ("bandwidth", "Bandwidth"),
+    ("aps", "Access points"),
     ("cpu", "CPU"),
     ("memory", "Memory"),
     ("clients", "Clients"),
@@ -227,7 +228,7 @@ def collect(key):
     v = dict(rx=None, tx=None, cpu=None, mem_used=None, mem_total=None,
              wired=0, wireless=0, uptime=None, gateways=0,
              devices={}, ports_total=0, ports_used=0,
-             poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={},
+             poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={}, aps={}, ap_names={},
              latency=None, internet_up=None, drops=None)
 
     sites = get_all(API + "/sites", key)
@@ -271,6 +272,14 @@ def collect(key):
         if meta.get("rc") != "ok":
             raise Fail("device list refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
         for dev in d.get("data") or []:
+            # Access points: their byte counters (all traffic through the AP).
+            if dev.get("type") == "uap":
+                rxb, txb = num(dev.get("rx_bytes")), num(dev.get("tx_bytes"))
+                total = rxb + txb if rxb is not None and txb is not None else num(dev.get("bytes"))
+                if total is not None:
+                    mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-6:] or "000000"
+                    v["aps"][f"ap{mac}"] = total
+                    v["ap_names"][f"ap{mac}"] = str(dev.get("name") or dev.get("model") or "AP " + mac)
             # Status box: devices by kind, and ports in use (link up) or free.
             kind = DEVICE_KINDS.get(str(dev.get("type", "")), "other")
             v["devices"][kind] = v["devices"].get(kind, 0) + 1
@@ -720,7 +729,7 @@ def _rrd_ds(path):
 
 def active_graphs():
     """The router graphs, plus the IKEA graphs that have data."""
-    graphs = list(GRAPHS)
+    graphs = [g for g in GRAPHS if g[0] != "aps" or os.path.exists(_ap_rrd())]
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -775,7 +784,7 @@ def _poe_port_labels():
     return {ds: (f"{n[0]} " if multi else "") + n[2] for ds, n in items}
 
 
-def update_dynamic_rrd(path, values, minmax="0:U"):
+def update_dynamic_rrd(path, values, minmax="0:U", dstype="GAUGE"):
     """Update an RRD with one data source per item (a PoE port, an IKEA
     device). Items seen for the first time are added with rrdtool tune;
     items missing this run are stored as unknown."""
@@ -783,16 +792,18 @@ def update_dynamic_rrd(path, values, minmax="0:U"):
         return
     if not os.path.exists(path):
         rrdtool("create", path, "--step", STEP, "--no-overwrite",
-                *[f"DS:{ds}:GAUGE:{HEARTBEAT}:{minmax}" for ds in sorted(values)], *_rras())
+                *[f"DS:{ds}:{dstype}:{HEARTBEAT}:{minmax}" for ds in sorted(values)], *_rras())
     else:
         info = rrdtool("info", path) or ""
         have = set(re.findall(r"^ds\[([^\]]+)\]\.index", info, re.M))
         new = [ds for ds in sorted(values) if ds not in have]
         if new and have:
-            rrdtool("tune", path, *[f"DS:{ds}:GAUGE:{HEARTBEAT}:{minmax}" for ds in new])
+            rrdtool("tune", path, *[f"DS:{ds}:{dstype}:{HEARTBEAT}:{minmax}" for ds in new])
     order = sorted(values)
     rrdtool("update", path, "--template", ":".join(order),
-            "N:" + ":".join("U" if values[ds] is None else f"{values[ds]:.2f}" for ds in order))
+            "N:" + ":".join("U" if values[ds] is None else
+                            (str(int(values[ds])) if dstype == "DERIVE" else f"{values[ds]:.2f}")
+                            for ds in order))
 
 
 def _merge_names(path, new):
@@ -808,6 +819,18 @@ def _merge_names(path, new):
         with open(path + ".tmp", "w") as fh:
             json.dump(names, fh)
         os.replace(path + ".tmp", path)
+
+
+def _ap_rrd():
+    return os.path.join(os.path.dirname(RRD_FILE), "aps.rrd")
+
+
+def update_ap_rrd(v):
+    if not v["aps"]:
+        return
+    _merge_names(os.path.join(os.path.dirname(RRD_FILE), "ap-names.json"), v["ap_names"])
+    # Byte counters: DERIVE with minimum 0, so an AP reboot leaves a gap, not a spike.
+    update_dynamic_rrd(_ap_rrd(), v["aps"], dstype="DERIVE")
 
 
 def update_poe_ports_rrd(v):
@@ -897,6 +920,7 @@ def update_rrd(v):
     rrdtool("update", RRD_FILE, "N:" + values)
     rrdtool("update", POE_RRD_FILE, f"N:{f(v['poe'])}:{f(v['poe_budget'])}")
     update_poe_ports_rrd(v)
+    update_ap_rrd(v)
 
 
 # ---------------------------------------------------------------- graphs --
@@ -1002,6 +1026,29 @@ def graph_defs(name):
               "GPRINT:alll:%7.0lf", "GPRINT:alla:%9.1lf",
               "COMMENT:         ", "GPRINT:allt:%9.0lf\\n"]
         return lines
+    if name == "aps":
+        q = _ap_rrd().replace(":", "\\:")
+        try:
+            with open(os.path.join(os.path.dirname(RRD_FILE), "ap-names.json")) as fh:
+                labels = json.load(fh)
+        except (OSError, ValueError):
+            labels = {}
+        sources = _rrd_ds(_ap_rrd())
+        d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
+        for i, ds in enumerate(sources):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            label = labels.get(ds, ds).replace(":", " ").replace("\\", "/")[:24]
+            d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
+                  f"CDEF:{ds}b={ds},8,*", f"CDEF:{ds}xb={ds}x,8,*",
+                  f"CDEF:{ds}g={ds},1000000000,/",
+                  f"VDEF:{ds}l={ds}b,LAST", f"VDEF:{ds}a={ds}b,AVERAGE",
+                  f"VDEF:{ds}p={ds}xb,MAXIMUM", f"VDEF:{ds}t={ds}g,TOTAL",
+                  f"AREA:{ds}b{col}C0:{label:<24}" + (":STACK" if i else ""),
+                  f"GPRINT:{ds}l:%7.2lf %sb/s", f"GPRINT:{ds}a:%7.2lf %sb/s",
+                  f"GPRINT:{ds}p:%7.2lf %sb/s", f"GPRINT:{ds}t:%8.2lf GB\\n"]
+        if not sources:
+            d.append("COMMENT:No access point data yet\\n")
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
     if name == "ikea-on":
         q = _ikea_rrd("on").replace(":", "\\:")
         return ["--vertical-label", "devices on", "--lower-limit", "0", "--units-exponent", "0"], [
@@ -1367,6 +1414,8 @@ def print_summary(v):
           f"({v['ports_used']} used, {v['ports_total'] - v['ports_used']} free)")
     ports = ", ".join(f"{v['poe_port_names'][ds][2]} {w:.1f} W"
                       for ds, w in sorted(v["poe_ports"].items(), key=lambda kv: v["poe_port_names"][kv[0]][1]))
+    print(f"  access points: {len(v['aps'])}" + (" (" + ", ".join(sorted(v["ap_names"].values())) + ")"
+                                                 if v["aps"] else ""))
     print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)" + (f" ({ports})" if ports else ""))
     print("  internet: " + {100: "up", 0: "DOWN"}.get(v["internet_up"], "unknown")
           + f", latency {v['latency']} ms")
