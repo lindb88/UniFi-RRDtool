@@ -11,10 +11,11 @@ clients (wired/wireless). Pages: day (index.html), month, quarter, year.
 Usage:
   unifi-rrd.py                    collect, update the RRD, redraw what is due
   unifi-rrd.py --test             fetch and print the values, write nothing
+  unifi-rrd.py --check            the same, as a short summary
   unifi-rrd.py --graphs           redraw every graph and page now, no fetch
   unifi-rrd.py --fingerprint URL  print the console's certificate fingerprint
 
-Needs only python3 and rrdtool (apt install rrdtool).
+Needs only python3 and rrdtool. Runs on Debian and OpenBSD.
 """
 
 # ---------------------------------------------------------------- settings --
@@ -832,6 +833,22 @@ def load_config():
             globals()[key] = val
 
 
+def print_summary(v):
+    f = v.get("flows_last_5min")
+    apps = v.get("apps_last_5min_mb")
+    na = "not available (see the warning above)"
+    print("  WAN counters: " + ("found" if v["gateways"] else "NOT found"))
+    print(f"  CPU: {v['cpu']}%   memory used: {int((v['mem_used'] or 0) / 1e6)} MB")
+    print(f"  clients: {v['wired']} wired, {v['wireless']} wireless")
+    print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)")
+    print("  internet: " + {100: "up", 0: "DOWN"}.get(v["internet_up"], "unknown")
+          + f", latency {v['latency']} ms")
+    print("  top apps, last 5 min: " + (", ".join(
+        f"{k} {n} MB" for k, n in sorted(apps.items(), key=lambda x: -x[1])[:3]) if apps else na))
+    print("  blocked flows, last 5 min: " + (", ".join(
+        f"{f[k]} {k}" for k in FLOW_RISKS) if f else na))
+
+
 def read_key():
     try:
         with open(API_KEY_FILE) as fh:
@@ -847,6 +864,7 @@ def main():
     ap = argparse.ArgumentParser(description="rrdtool graphs for a UniFi gateway")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--test", action="store_true", help="fetch and print the values, write nothing")
+    g.add_argument("--check", action="store_true", help="like --test, as a short summary (used by the installers)")
     g.add_argument("--graphs", action="store_true", help="redraw all graphs and pages now, no fetch")
     g.add_argument("--fingerprint", metavar="URL", help="print the console's certificate fingerprint")
     g.add_argument("--version", action="version", version="unifi-rrd " + VERSION)
@@ -857,7 +875,7 @@ def main():
             print_fingerprint(a.fingerprint)
             return 0
         load_config()
-        if a.test:
+        if a.test or a.check:
             key = read_key()
             v = collect(key)
             try:
@@ -873,7 +891,10 @@ def main():
             except Fail as e:
                 v["apps_last_5min_mb"] = None
                 print("warning: " + str(e), file=sys.stderr)
-            print(json.dumps(v, indent=2))
+            if a.check:
+                print_summary(v)
+            else:
+                print(json.dumps(v, indent=2))
             if not v["gateways"]:
                 print("warning: no gateway with WAN counters found", file=sys.stderr)
             return 0

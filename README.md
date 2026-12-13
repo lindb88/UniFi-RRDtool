@@ -1,6 +1,7 @@
 # UniFi-RRDtool
 
-rrdtool graphs for a UniFi gateway, served by Apache on Debian 13.
+rrdtool graphs for a UniFi gateway, served by Apache on Debian 13 or by
+httpd on OpenBSD.
 
 One standalone Python script, run from cron every 5 minutes, reads the
 gateway through the UniFi Network API, stores the values in an RRD file and
@@ -63,6 +64,31 @@ The Apache config allows only private (LAN) addresses; edit
 fill in as data arrives: the bandwidth line needs two runs (10 minutes)
 before it shows anything.
 
+## Install on OpenBSD
+
+```
+git clone https://github.com/lindb88/UniFi-RRDtool.git
+doas sh UniFi-RRDtool/install-openbsd.sh
+```
+
+(`install.sh` also works: on OpenBSD it hands over to `install-openbsd.sh`.)
+It asks the same three questions and then:
+
+- installs `python3` and `rrdtool` with `pkg_add`
+- creates the `_unifirrd` user, `/var/db/unifi-rrd` for the data and
+  `/var/www/unifi-rrd` for the pages
+- installs a cron job in `_unifirrd`'s crontab (`crontab -u _unifirrd -l`)
+- **httpd:** if there is no `/etc/httpd.conf`, writes one that serves the
+  pages at `/router/` and starts httpd. If you already have one, it is
+  left alone, and the installer prints the two `location` blocks to paste
+  into your `server` block (then `rcctl reload httpd`).
+
+httpd can't limit by address the way Apache's `Require ip` does, so to keep
+the pages on your LAN, block port 80 from outside in `pf.conf`.
+
+Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
+`git pull` and running the installer again.
+
 ## How it works
 
 - **Data**: one call to the integration API for the sites and clients, and
@@ -107,6 +133,7 @@ before it shows anything.
 | File | Installed as |
 | --- | --- |
 | `install.sh` | (run once; not installed) |
+| `install-openbsd.sh` | (run once on OpenBSD; not installed) |
 | `unifi-rrd.py` | `/usr/local/bin/unifi-rrd.py` |
 | `unifi-rrd.cron` | `/etc/cron.d/unifi-rrd` |
 | `apache-unifi-rrd.conf` | `/etc/apache2/conf-available/unifi-rrd.conf` |

@@ -1,5 +1,6 @@
 #!/bin/sh
 # unifi-rrd installer for Debian (12 or 13) with Apache.
+# On OpenBSD this runs install-openbsd.sh instead.
 #
 #   su -                                # become root (the dash matters)
 #   sh /path/to/unifi-rrd/install.sh
@@ -8,6 +9,11 @@
 # are kept. Run with --reconfigure to enter the settings again.
 
 set -eu
+
+# On OpenBSD, hand over to the OpenBSD installer.
+if [ "$(uname -s)" = OpenBSD ]; then
+    exec sh "$(dirname "$0")/install-openbsd.sh" "$@"
+fi
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
@@ -109,24 +115,9 @@ EOF
 fi
 
 say "4/6  Testing the connection to the router"
-if ! OUT=$(runuser -u "$USER_NAME" -- "$BIN" --test 2>&1); then
-    echo "$OUT"
+if ! runuser -u "$USER_NAME" -- "$BIN" --check; then
     die "the test failed; fix the problem above, then run: sh $0 --reconfigure"
 fi
-echo "$OUT" | python3 -c '
-import json, sys
-t = sys.stdin.read()
-v = json.loads(t[t.index("{"):t.rindex("}") + 1])
-f = v.get("flows_last_5min") or {}
-print("  WAN counters: %s" % ("found" if v.get("gateways") else "NOT found"))
-print("  CPU: %s%%   memory used: %s MB" % (v.get("cpu"), int((v.get("mem_used") or 0) / 1e6)))
-print("  clients: %s wired, %s wireless" % (v.get("wired"), v.get("wireless")))
-print("  PoE: %s W on %s switch(es)" % (v.get("poe"), v.get("switches")))
-print("  internet: %s, latency %s ms" % ({100: "up", 0: "DOWN"}.get(v.get("internet_up"), "unknown"), v.get("latency")))
-a = v.get("apps_last_5min_mb")
-print("  top apps, last 5 min: " + (", ".join("%s %s MB" % (k, n) for k, n in sorted(a.items(), key=lambda x: -x[1])[:3]) if a else "not available (see warning above)"))
-print("  blocked flows, last 5 min: " + (", ".join("%s %s" % (f[k], k) for k in ("low", "medium", "high")) if f else "not available (see warning above)"))
-'
 
 say "5/6  Cron job and Apache"
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
