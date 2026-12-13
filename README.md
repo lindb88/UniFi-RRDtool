@@ -148,9 +148,11 @@ pairing times out, check that your network's MTU is 1500.
 - **PoE** is kept in its own file, `/var/lib/unifi-rrd/poe.rrd`, with the
   same steps. The budget comes from the switch; if it reports none,
   `POE_BUDGET` at the top of the script (60 W) is used.
-- **Access points** are kept in `aps.rrd` (one byte counter per AP, as
-  `DERIVE`, so an AP reboot leaves a gap, not a spike), names in
-  `ap-names.json`.
+- **Access points** are kept in `aps.rrd` as bytes per second per AP,
+  names in `ap-names.json`. Many APs (for example the U6-LR and UAP-AC-Lite)
+  report no byte totals at the top level, so the script uses a running
+  total from the AP's SSIDs or uplink when there is one, and the AP's own
+  live rate (`bytes-r`) otherwise.
 - **PoE per port** is kept in `poe-ports.rrd`, with the port names in
   `poe-ports.json`. A port that starts giving PoE later is added to the
   file automatically (`rrdtool tune`).

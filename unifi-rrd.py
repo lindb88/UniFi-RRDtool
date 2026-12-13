@@ -272,13 +272,15 @@ def collect(key):
         if meta.get("rc") != "ok":
             raise Fail("device list refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
         for dev in d.get("data") or []:
-            # Access points: their byte counters (all traffic through the AP).
+            # Access points: traffic through each AP. Many APs list no byte totals at
+            # the top level (only switches and gateways do), so look for a running
+            # total in a few places and keep the AP's live rate (bytes-r) as fallback.
             if dev.get("type") == "uap":
-                rxb, txb = num(dev.get("rx_bytes")), num(dev.get("tx_bytes"))
-                total = rxb + txb if rxb is not None and txb is not None else num(dev.get("bytes"))
-                if total is not None:
+                counter, source = _ap_counter(dev)
+                rate = num(dev.get("bytes-r"))
+                if counter is not None or rate is not None:
                     mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-6:] or "000000"
-                    v["aps"][f"ap{mac}"] = total
+                    v["aps"][f"ap{mac}"] = (counter, source, rate)
                     v["ap_names"][f"ap{mac}"] = str(dev.get("name") or dev.get("model") or "AP " + mac)
             # Status box: devices by kind, and ports in use (link up) or free.
             kind = DEVICE_KINDS.get(str(dev.get("type", "")), "other")
@@ -821,16 +823,56 @@ def _merge_names(path, new):
         os.replace(path + ".tmp", path)
 
 
+def _ap_counter(dev):
+    """A running byte total for an AP, and where it came from, or (None, None)."""
+    r, t = num(dev.get("rx_bytes")), num(dev.get("tx_bytes"))
+    if r is not None and t is not None:
+        return r + t, "device"
+    vaps = [x for x in dev.get("vap_table") or [] if isinstance(x, dict)]
+    pairs = [(num(x.get("rx_bytes")), num(x.get("tx_bytes"))) for x in vaps]
+    if pairs and all(a is not None and b is not None for a, b in pairs):
+        return sum(a + b for a, b in pairs), "vap"
+    up = dev.get("uplink") or {}
+    r, t = num(up.get("rx_bytes")), num(up.get("tx_bytes"))
+    if r is not None and t is not None:
+        return r + t, "uplink"
+    return None, None
+
+
 def _ap_rrd():
     return os.path.join(os.path.dirname(RRD_FILE), "aps.rrd")
 
 
 def update_ap_rrd(v):
+    """Store bytes per second per AP: from the change in its running total since
+    the last run when there is one, otherwise the AP's own live rate."""
     if not v["aps"]:
         return
-    _merge_names(os.path.join(os.path.dirname(RRD_FILE), "ap-names.json"), v["ap_names"])
-    # Byte counters: DERIVE with minimum 0, so an AP reboot leaves a gap, not a spike.
-    update_dynamic_rrd(_ap_rrd(), v["aps"], dstype="DERIVE")
+    base = os.path.dirname(RRD_FILE)
+    _merge_names(os.path.join(base, "ap-names.json"), v["ap_names"])
+    state_file = os.path.join(base, "aps.state")
+    try:
+        with open(state_file) as fh:
+            last = json.load(fh)
+    except (OSError, ValueError):
+        last = {}
+    now = time.time()
+    rates, keep = {}, {}
+    for ds, (counter, source, live) in v["aps"].items():
+        rate = None
+        prev = last.get(ds)
+        if counter is not None:
+            keep[ds] = [now, counter, source]
+            if (prev and prev[2] == source and counter >= prev[1]
+                    and 0 < now - prev[0] <= 3 * STEP):
+                rate = (counter - prev[1]) / (now - prev[0])
+        if rate is None:
+            rate = live   # first run, AP restarted, or no running total at all
+        rates[ds] = rate
+    with open(state_file + ".tmp", "w") as fh:
+        json.dump(keep, fh)
+    os.replace(state_file + ".tmp", state_file)
+    update_dynamic_rrd(_ap_rrd(), rates)   # GAUGE, bytes per second
 
 
 def update_poe_ports_rrd(v):
