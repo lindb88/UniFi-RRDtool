@@ -484,133 +484,196 @@ def collect_apps(key, sites=None, commit=True):
 
 
 # ------------------------------------------------------------ data usage --
-# WAN data usage from the gateway's own reports (stat/report), the data
-# UniFi's own usage charts use: hourly for recent days, daily for longer.
-# On the first run the RRD is back-filled with the history the gateway
-# already keeps, so the graph does not start empty.
+# WAN data usage, counted from the gateway's WAN byte counters on every run
+# (exact), in usage.rrd and per day in usage-days.json.
+#
+# Earlier days: Cloud Gateways keep no WAN usage history (their stat/report
+# reports are empty). The only history they keep is Traffic Identification,
+# the per-app traffic UniFi shows, which can be asked for any day. It measures
+# the clients' traffic as the gateway recognised it, not the WAN port, so it
+# is first compared with the WAN counters since the gateway last started. If
+# the two are close, earlier days are filled in from it, scaled by their
+# ratio, into usage-history.rrd and marked as estimates. If not, nothing is
+# filled in. (The same method as the Dashboard project's back-fill.)
 
-USAGE_BACKFILL_DAYS = 370
-USAGE_HEARTBEAT = 2 * 86400   # back-filled daily rows must cover whole days
-WAN_RX = ("wan-rx_bytes", "wan2-rx_bytes")
-WAN_TX = ("wan-tx_bytes", "wan2-tx_bytes")
+USAGE_VERSION = 2
+FILL_DAYS = 370            # how far back to look
+FILL_BUDGET = 20           # seconds of filling in per run at most
+FILL_MIN_UPTIME = 86400    # compare over at least a day
+FILL_MIN_RATIO, FILL_MAX_RATIO = 0.80, 1.25
 
 
 def _usage_rrd():
     return USAGE_RRD_FILE or os.path.join(os.path.dirname(RRD_FILE), "usage.rrd")
 
 
+def _usage_path(name):
+    return os.path.join(os.path.dirname(_usage_rrd()), name)
+
+
+def _load(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def _save(path, data):
+    with open(path + ".tmp", "w") as fh:
+        json.dump(data, fh)
+    os.replace(path + ".tmp", path)
+
+
 def _sites(key):
     return [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
 
 
-def get_report(key, sites, interval, start, end):
-    """{interval start (unix s): [rx bytes, tx bytes]} from the gateway's
-    'hourly' or 'daily' site reports, added up over all sites."""
-    out, seen = {}, False
+def traffic_id_bytes(key, sites, start, end):
+    """[download, upload] bytes that Traffic Identification saw in [start, end)."""
+    rx = tx = 0
     for site in sites:
-        path = f"/proxy/network/api/s/{urllib.parse.quote(site, safe='')}/stat/report/{interval}.site"
-        try:
-            ans = get_json(path, key, post={"attrs": ["time", *WAN_RX, *WAN_TX],
-                                            "start": int(start * 1000), "end": int(end * 1000)})
-        except Fail as e:
-            raise Fail(f"data usage: {e}")
-        meta = (ans.get("meta") or {}) if isinstance(ans, dict) else {}
-        if meta.get("rc") != "ok":
-            raise Fail("data usage: report refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
-        for row in ans.get("data") or []:
-            t = num(row.get("time"))
-            if t is None:
-                continue
-            if any(k in row for k in WAN_RX + WAN_TX):
-                seen = True
-            cur = out.setdefault(int(t // 1000), [0, 0])
-            cur[0] += sum(num(row.get(k)) or 0 for k in WAN_RX)
-            cur[1] += sum(num(row.get(k)) or 0 for k in WAN_TX)
-    if out and not seen:
-        raise Fail("data usage: the gateway's reports have no WAN byte counts")
-    return out
+        path = (f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic"
+                f"?start={int(start * 1000)}&end={int(end * 1000) - 1}&includeUnidentified=true")
+        ans = get_json(path, key)
+        for app in (ans.get("total_usage_by_app") or []) if isinstance(ans, dict) else []:
+            rx += num(app.get("bytes_received")) or 0
+            tx += num(app.get("bytes_transmitted")) or 0
+    return [rx, tx]
 
 
-def update_usage(key):
-    """Add the finished hours since the last run to usage.rrd (back-filling
-    it from the gateway's history the first time)."""
+def _local_day(ts):
+    return datetime.date.fromtimestamp(ts).isoformat()
+
+
+def _day_start(day):
+    return datetime.datetime.combine(datetime.date.fromisoformat(day), datetime.time()).timestamp()
+
+
+def update_usage(key, v):
+    """Count the WAN bytes since the last run, then fill in a little history."""
     path = _usage_rrd()
-    state_file = path + ".state"
-    now = int(time.time())
-    hour_now = now // 3600 * 3600
-    sites = _sites(key)
-    rows = []   # (end of interval, rx bytes/s, tx bytes/s)
+    st = _load(_usage_path("usage.state"), {})
+    days = _load(_usage_path("usage-days.json"), {})
+    now = time.time()
+    if st.get("v") != USAGE_VERSION:
+        # First run, or usage.rrd from the first version (gateway reports): start over.
+        for f in (path, path + ".state", _usage_path("usage.json"), _usage_path("usage-history.rrd")):
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+        days = {}
+        st = {"v": USAGE_VERSION, "first": now, "fill": {}}
     if not os.path.exists(path):
-        hourly = get_report(key, sites, "hourly", now - 14 * 86400, now)
-        first_hour = min(hourly) if hourly else hour_now
-        start_day = (now // 86400 - USAGE_BACKFILL_DAYS) * 86400
-        daily = get_report(key, sites, "daily", start_day, first_hour)
-        for d in sorted(daily):
-            if d + 86400 <= first_hour:
-                rows.append((d + 86400, daily[d][0] / 86400, daily[d][1] / 86400))
-        for h in sorted(hourly):
-            if h + 3600 <= hour_now:
-                rows.append((h + 3600, hourly[h][0] / 3600, hourly[h][1] / 3600))
-        rrdtool("create", path, "--step", 3600, "--start", start_day - 86400, "--no-overwrite",
-                f"DS:rx:GAUGE:{USAGE_HEARTBEAT}:0:U", f"DS:tx:GAUGE:{USAGE_HEARTBEAT}:0:U",
-                "RRA:AVERAGE:0.5:1:1500",     # hourly for ~62 days
-                "RRA:AVERAGE:0.5:24:1900")    # daily for ~5 years
-    else:
-        try:
-            with open(state_file) as fh:
-                last = int(json.load(fh)["last"])
-        except (OSError, ValueError, KeyError, TypeError):
-            last = hour_now - 3 * 3600
-        since = max(last, now - 2 * 86400)
-        hourly = get_report(key, sites, "hourly", since - 3600, now)
-        for h in sorted(hourly):
-            if last < h + 3600 <= hour_now:
-                rows.append((h + 3600, hourly[h][0] / 3600, hourly[h][1] / 3600))
-    for i in range(0, len(rows), 500):
-        rrdtool("update", path, "--skip-past-updates",
-                *[f"{t}:{rx:.3f}:{tx:.3f}" for t, rx, tx in rows[i:i + 500]])
-    if rows:
-        with open(state_file + ".tmp", "w") as fh:
-            json.dump({"last": rows[-1][0]}, fh)
-        os.replace(state_file + ".tmp", state_file)
-    return len(rows)
+        rrdtool("create", path, "--step", 3600, "--start", int(now) - 3600, "--no-overwrite",
+                f"DS:rx:GAUGE:{2 * 86400}:0:U", f"DS:tx:GAUGE:{2 * 86400}:0:U",
+                "RRA:AVERAGE:0.5:1:1500", "RRA:AVERAGE:0.5:24:1900")
+
+    rx, tx = v.get("rx"), v.get("tx")
+    if rx is not None and tx is not None:
+        last = st.get("last")
+        if last and rx >= last["rx"] and tx >= last["tx"] and 0 < now - last["t"] <= 2 * 86400:
+            drx, dtx, dt = rx - last["rx"], tx - last["tx"], now - last["t"]
+            rrdtool("update", path, f"{int(now)}:{drx / dt:.3f}:{dtx / dt:.3f}")
+            day = days.setdefault(_local_day(now), [0, 0, "counted"])
+            day[0] += drx
+            day[1] += dtx
+            day[2] = "counted"
+        # A counter that went down means the gateway restarted: start again from here.
+        st["last"] = {"t": now, "rx": rx, "tx": tx}
+
+    try:
+        fill_history(key, v, st, days)
+    finally:
+        _save(_usage_path("usage-days.json"), days)
+        _save(_usage_path("usage.state"), st)
 
 
-def usage_summary(key):
-    """Bytes [down, up] for today, yesterday, this month and last month, in
-    local time, from the gateway's reports."""
-    now = datetime.datetime.now()
-    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    yesterday = midnight - datetime.timedelta(days=1)
-    month = midnight.replace(day=1)
-    last_month = (month - datetime.timedelta(days=1)).replace(day=1)
+def fill_history(key, v, st, days):
+    fill = st.setdefault("fill", {})
+    if fill.get("status") in ("done", "skipped"):
+        return
+    now = time.time()
+    first_day = _local_day(st["first"])
     sites = _sites(key)
-    hourly = get_report(key, sites, "hourly", yesterday.timestamp(), now.timestamp())
-    daily = get_report(key, sites, "daily", last_month.timestamp(), midnight.timestamp())
+    if not fill.get("status"):
+        up = v.get("uptime")
+        if not up or up < FILL_MIN_UPTIME or v.get("rx") is None:
+            fill["note"] = "waiting for the gateway to have been up for a day, to compare"
+            return
+        ti = traffic_id_bytes(key, sites, now - up, now)
+        wan = [v["rx"], v["tx"]]
+        if sum(ti) <= 0:
+            fill.update(status="skipped", note="Traffic Identification has no data (is it turned on?)")
+            return
+        ratio = sum(ti) / sum(wan)
+        if not FILL_MIN_RATIO <= ratio <= FILL_MAX_RATIO:
+            fill.update(status="skipped",
+                        note=f"Traffic Identification differs too much from the WAN counters "
+                             f"({ratio:.0%} of them), so earlier days are not estimated")
+            return
+        fill.update(status="filling", factor=[wan[0] / ti[0] if ti[0] else 1, wan[1] / ti[1] if ti[1] else 1],
+                    ratio=ratio, next=_local_day(now - FILL_DAYS * 86400), empty=0)
+        hist = _usage_path("usage-history.rrd")
+        if not os.path.exists(hist):
+            rrdtool("create", hist, "--step", 86400, "--start", int(_day_start(fill["next"])) - 86400,
+                    f"DS:rx:GAUGE:{2 * 86400}:0:U", f"DS:tx:GAUGE:{2 * 86400}:0:U",
+                    "RRA:AVERAGE:0.5:1:1900")
 
-    def total(rows, a, b):
-        t = [0, 0]
-        for ts, (rx, tx) in rows.items():
-            if a.timestamp() <= ts < b.timestamp():
+    hist = _usage_path("usage-history.rrd")
+    started = time.time()
+    rows = []
+    while fill["next"] < first_day and time.time() - started < FILL_BUDGET:
+        day = fill["next"]
+        a = _day_start(day)
+        b = _day_start((datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat())
+        ti = traffic_id_bytes(key, sites, a, b)
+        if sum(ti) > 0:
+            est = [ti[0] * fill["factor"][0], ti[1] * fill["factor"][1]]
+            days[day] = [est[0], est[1], "estimate"]
+            rows.append(f"{int(b)}:{est[0] / (b - a):.3f}:{est[1] / (b - a):.3f}")
+            fill.setdefault("oldest", day)
+        fill["next"] = (datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat()
+    if rows:
+        rrdtool("update", hist, "--skip-past-updates", *rows)
+    if fill["next"] >= first_day:
+        # The first day itself: estimate the hours before counting started.
+        a = _day_start(first_day)
+        if st["first"] - a > 60:
+            ti = traffic_id_bytes(key, sites, a, st["first"])
+            if sum(ti) > 0:
+                day = days.setdefault(first_day, [0, 0, "counted"])
+                day[0] += ti[0] * fill["factor"][0]
+                day[1] += ti[1] * fill["factor"][1]
+                day[2] = "estimate"
+        fill["status"] = "done"
+        fill["note"] = (f"days before {first_day} estimated from Traffic Identification"
+                        + (f", from {fill['oldest']}" if fill.get("oldest") else " (none found)"))
+
+
+def usage_totals():
+    """Bytes [down, up] and whether estimated, for today, yesterday, this month
+    and last month, from usage-days.json."""
+    days = _load(_usage_path("usage-days.json"), None)
+    if days is None:
+        return None
+    today = datetime.date.today()
+    month = today.replace(day=1)
+    last_month = (month - datetime.timedelta(days=1)).replace(day=1)
+
+    def total(a, b):   # days a <= d < b
+        t = [0, 0, False]
+        for d, (rx, tx, kind) in days.items():
+            if a.isoformat() <= d < b.isoformat():
                 t[0] += rx
                 t[1] += tx
+                t[2] = t[2] or kind == "estimate"
         return t
-    today = total(hourly, midnight, now + datetime.timedelta(hours=1))
-    yday = total(daily, yesterday, midnight) if any(
-        yesterday.timestamp() <= t < midnight.timestamp() for t in daily) else total(hourly, yesterday, midnight)
-    this_m = total(daily, month, midnight)
-    this_m = [this_m[0] + today[0], this_m[1] + today[1]]
-    return {"today": today, "yesterday": yday, "this_month": this_m,
-            "last_month": total(daily, last_month, month),
-            "month": month.strftime("%B"), "last_month_name": last_month.strftime("%B"),
-            "time": int(time.time())}
-
-
-def save_usage_summary(summary):
-    path = os.path.join(os.path.dirname(_usage_rrd()), "usage.json")
-    with open(path + ".tmp", "w") as fh:
-        json.dump(summary, fh)
-    os.replace(path + ".tmp", path)
+    one = datetime.timedelta(days=1)
+    return {"today": total(today, today + one), "yesterday": total(today - one, today),
+            "this_month": total(month, today + one), "last_month": total(last_month, month),
+            "month": month.strftime("%B"), "last_month_name": last_month.strftime("%B")}
 
 
 def fmt_bytes(b):
@@ -618,18 +681,19 @@ def fmt_bytes(b):
 
 
 def usage_html():
-    try:
-        with open(os.path.join(os.path.dirname(_usage_rrd()), "usage.json")) as fh:
-            u = json.load(fh)
-    except (OSError, ValueError):
+    u = usage_totals()
+    if not u:
         return ""
     tiles = [("Today", u["today"]), ("Yesterday", u["yesterday"]),
-             (u.get("month", "This month"), u["this_month"]),
-             (u.get("last_month_name", "Last month"), u["last_month"])]
+             (u["month"], u["this_month"]), (u["last_month_name"], u["last_month"])]
+    note = _load(_usage_path("usage.state"), {}).get("fill", {}).get("note", "")
+    est = any(t[2] for _, t in tiles)
     return ('<section><h2>Data usage</h2><div class="status">' + "".join(
-        f'<div><b>{fmt_bytes(rx + tx)}</b><span>{html.escape(name)}</span>'
+        f'<div><b>{"~" if e else ""}{fmt_bytes(rx + tx)}</b><span>{html.escape(name)}</span>'
         f'<small>&darr; {fmt_bytes(rx)} &nbsp; &uarr; {fmt_bytes(tx)}</small></div>'
-        for name, (rx, tx) in tiles) + "</div></section>")
+        for name, (rx, tx, e) in tiles) + "</div>"
+        + (f'<p class="note">~ includes estimated days: {html.escape(note)}.</p>' if est and note else "")
+        + "</section>")
 
 
 # --------------------------------------------------------- IKEA DIRIGERA --
@@ -1171,6 +1235,17 @@ def _speed_defs():
     return d
 
 
+def _usage_defs(q, step):
+    """rx and tx in bytes/s: counted where there is a count, else estimated."""
+    hist = _usage_path("usage-history.rrd")
+    if not os.path.exists(hist):
+        return [f"DEF:rx={q}:rx:AVERAGE:step={step}", f"DEF:tx={q}:tx:AVERAGE:step={step}"]
+    h = hist.replace(":", "\\:")
+    return [f"DEF:crx={q}:rx:AVERAGE:step={step}", f"DEF:ctx={q}:tx:AVERAGE:step={step}",
+            f"DEF:hrx={h}:rx:AVERAGE:step={step}", f"DEF:htx={h}:tx:AVERAGE:step={step}",
+            "CDEF:rx=crx,UN,hrx,crx,IF", "CDEF:tx=ctx,UN,htx,ctx,IF"]
+
+
 def graph_defs(name, period="day"):
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
@@ -1271,11 +1346,12 @@ def graph_defs(name, period="day"):
         return lines
     if name == "usage":
         q = _usage_rrd().replace(":", "\\:")
+        hist = _usage_path("usage-history.rrd")
         step = 3600 if period == "day" else 86400
         per = "hour" if step == 3600 else "day"
         return ["--vertical-label", f"GB per {per}", "--lower-limit", "0", "--step", str(step),
                 "--units-exponent", "0"], [
-            f"DEF:rx={q}:rx:AVERAGE:step={step}", f"DEF:tx={q}:tx:AVERAGE:step={step}",
+            *_usage_defs(q, step),
             f"CDEF:rxb=rx,{step},*,1000000000,/", f"CDEF:txb=tx,{step},*,1000000000,/",
             "CDEF:rxs=rx,1000000000,/", "CDEF:txs=tx,1000000000,/", "CDEF:alls=rxs,txs,ADDNAN",
             "VDEF:rxt=rxs,TOTAL", "VDEF:txt=txs,TOTAL", "VDEF:allt=alls,TOTAL",
@@ -1500,6 +1576,7 @@ h2 small { color: #6B7280; font-weight: 400; font-size: 12px; }
 td.c4 { white-space: normal; }
 .nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
 @media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
+.note { color: #6B7280; font-size: 12px; margin: 8px 4px 0; }
 .on { color: #16A34A; font-weight: 600; }
 .bad { color: #DC2626; font-weight: 600; }
 """
@@ -1686,9 +1763,12 @@ def print_summary(v):
     print("  top apps, last 5 min: " + (", ".join(
         f"{k} {n} MB" for k, n in sorted(apps.items(), key=lambda x: -x[1])[:3]) if apps else na))
     u = v.get("data_usage")
-    print("  data usage (from UniFi's reports): " + (
-        f"today {fmt_bytes(sum(u['today']))}, {u['month']} {fmt_bytes(sum(u['this_month']))}, "
-        f"{u['last_month_name']} {fmt_bytes(sum(u['last_month']))}" if u else na))
+    print("  data usage: " + (
+        f"today {fmt_bytes(sum(u['today'][:2]))}, {u['month']} {fmt_bytes(sum(u['this_month'][:2]))}, "
+        f"{u['last_month_name']} {fmt_bytes(sum(u['last_month'][:2]))}" if u
+        else "starts counting with the next run"))
+    if v.get("data_usage_note"):
+        print("    history: " + v["data_usage_note"])
     if "ikea" in v:
         k = v["ikea"]
         print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
@@ -1744,11 +1824,8 @@ def main():
             except Fail as e:
                 v["apps_last_5min_mb"] = None
                 print("warning: " + str(e), file=sys.stderr)
-            try:
-                v["data_usage"] = usage_summary(key)
-            except Fail as e:
-                v["data_usage"] = None
-                print("warning: " + str(e), file=sys.stderr)
+            v["data_usage"] = usage_totals()
+            v["data_usage_note"] = _load(_usage_path("usage.state"), {}).get("fill", {}).get("note")
             if DIRIGERA_HUB.strip():
                 try:
                     ik = collect_ikea()
@@ -1791,6 +1868,7 @@ def main():
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         status = f"Updated {stamp}" if not a.graphs else f"Graphs redrawn {stamp}"
         if not a.graphs:
+            v = None
             try:
                 v = collect(read_key())
                 update_rrd(v)
@@ -1809,10 +1887,10 @@ def main():
             except Fail as e:
                 problems.append(str(e))
             try:
-                update_usage(read_key())
-                save_usage_summary(usage_summary(read_key()))
+                if v is not None:
+                    update_usage(read_key(), v)
             except Fail as e:
-                problems.append(str(e))
+                problems.append(f"data usage: {e}")
             try:
                 update_apps_rrd(collect_apps(read_key()))
             except Fail as e:
