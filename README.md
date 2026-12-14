@@ -167,12 +167,11 @@ pairing times out, check that your network's MTU is 1500.
   empty), so for the days before you installed, the script uses the only
   history they keep: Traffic Identification. That measures the clients'
   traffic as the gateway recognised it, not the WAN port, so it is first
-  compared with the WAN counters since the gateway last started. If the two
-  are within 80–125% of each other, up to a year of earlier days is filled
+  compared with what the script itself has counted over its first full day
+  (the same hours on both sides). If the two are within 80–125% of each other, up to a year of earlier days is filled
   in, scaled by their ratio (`usage-history.rrd`); otherwise nothing is
   filled in and the reason is shown. Filling in runs a little each run, so
-  it can take half an hour, and waits until the gateway has been up for a
-  day. To redo it, delete `usage.state`.
+  it can take half an hour, and starts after a full day of counting. To redo it, delete `usage.state`.
 - **Access points** are kept in `aps.rrd` as bytes per second per AP,
   names in `ap-names.json`. Many APs (for example the U6-LR and UAP-AC-Lite)
   report no byte totals at the top level, so the script uses a running

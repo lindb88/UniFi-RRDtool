@@ -499,7 +499,7 @@ def collect_apps(key, sites=None, commit=True):
 USAGE_VERSION = 2
 FILL_DAYS = 370            # how far back to look
 FILL_BUDGET = 20           # seconds of filling in per run at most
-FILL_MIN_UPTIME = 86400    # compare over at least a day
+FILL_MIN_UPTIME = 86400    # compare over at least a day of counting
 FILL_MIN_RATIO, FILL_MAX_RATIO = 0.80, 1.25
 
 
@@ -576,6 +576,11 @@ def update_usage(key, v):
         if last and rx >= last["rx"] and tx >= last["tx"] and 0 < now - last["t"] <= 2 * 86400:
             drx, dtx, dt = rx - last["rx"], tx - last["tx"], now - last["t"]
             rrdtool("update", path, f"{int(now)}:{drx / dt:.3f}:{dtx / dt:.3f}")
+            # bytes down, up, seconds counted, and when this count started
+            c = st.setdefault("counted", [0, 0, 0, last["t"]])
+            c[0] += drx
+            c[1] += dtx
+            c[2] += dt
             day = days.setdefault(_local_day(now), [0, 0, "counted"])
             day[0] += drx
             day[1] += dtx
@@ -592,26 +597,40 @@ def update_usage(key, v):
 
 def fill_history(key, v, st, days):
     fill = st.setdefault("fill", {})
+    if fill.get("method") != "counted":
+        # The first version compared over the gateway's uptime, which is wrong
+        # when its WAN counters restart without the gateway restarting.
+        fill.clear()
+        fill["method"] = "counted"
+        for d in [d for d, row in days.items() if row[2] == "estimate"]:
+            del days[d]
+        try:
+            os.remove(_usage_path("usage-history.rrd"))
+        except FileNotFoundError:
+            pass
     if fill.get("status") in ("done", "skipped"):
         return
     now = time.time()
     first_day = _local_day(st["first"])
     sites = _sites(key)
     if not fill.get("status"):
-        up = v.get("uptime")
-        if not up or up < FILL_MIN_UPTIME or v.get("rx") is None:
-            fill["note"] = "waiting for the gateway to have been up for a day, to compare"
+        # Compare over the time this script has counted itself: the same
+        # hours on both sides, whatever the gateway's counters did before.
+        c = st.get("counted") or [0, 0, 0, now]
+        if c[2] < FILL_MIN_UPTIME:
+            fill["note"] = (f"waiting for a full day of counting to compare with "
+                            f"({c[2] / 3600:.0f} of 24 hours so far)")
             return
-        ti = traffic_id_bytes(key, sites, now - up, now)
-        wan = [v["rx"], v["tx"]]
+        ti = traffic_id_bytes(key, sites, c[3], now)
+        wan = c[:2]
         if sum(ti) <= 0:
             fill.update(status="skipped", note="Traffic Identification has no data (is it turned on?)")
             return
-        ratio = sum(ti) / sum(wan)
+        ratio = sum(ti) / sum(wan) if sum(wan) else 0
         if not FILL_MIN_RATIO <= ratio <= FILL_MAX_RATIO:
             fill.update(status="skipped",
-                        note=f"Traffic Identification differs too much from the WAN counters "
-                             f"({ratio:.0%} of them), so earlier days are not estimated")
+                        note=f"Traffic Identification differs too much from the counted WAN "
+                             f"traffic ({ratio:.0%} of it), so earlier days are not estimated")
             return
         fill.update(status="filling", factor=[wan[0] / ti[0] if ti[0] else 1, wan[1] / ti[1] if ti[1] else 1],
                     ratio=ratio, next=_local_day(now - FILL_DAYS * 86400), empty=0)
