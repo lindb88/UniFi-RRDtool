@@ -228,7 +228,7 @@ def num(v):
 def collect(key):
     """Return the current values as a dict; a value is None if unknown."""
     v = dict(rx=None, tx=None, cpu=None, mem_used=None, mem_total=None,
-             wired=0, wireless=0, uptime=None, gateways=0,
+             wired=0, wireless=0, vpn=0, uptime=None, gateways=0,
              devices={}, ports_total=0, ports_used=0,
              poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={}, aps={}, ap_names={},
              latency=None, internet_up=None, drops=None)
@@ -246,6 +246,8 @@ def collect(key):
                 v["wired"] += 1
             elif t == "WIRELESS":
                 v["wireless"] += 1
+            elif t in ("VPN", "TELEPORT"):   # VPN server clients and Teleport
+                v["vpn"] += 1
 
     # Internet health: latency, up/down and connection drops.
     for ref in refs:
@@ -1098,6 +1100,7 @@ def create_rrd():
         f"DS:mem_total:GAUGE:{HEARTBEAT}:0:U",
         f"DS:wired:GAUGE:{HEARTBEAT}:0:U",
         f"DS:wireless:GAUGE:{HEARTBEAT}:0:U",
+        f"DS:vpn:GAUGE:{HEARTBEAT}:0:U",
     ]
     rrdtool("create", RRD_FILE, "--step", STEP, "--no-overwrite", *ds, *_rras())
 
@@ -1107,12 +1110,12 @@ def update_rrd(v):
         if x is None:
             return "U"
         return str(int(x)) if integer else f"{x:.2f}"
-    values = ":".join([
-        f(v["rx"], True), f(v["tx"], True), f(v["cpu"]),
-        f(v["mem_used"], True), f(v["mem_total"], True),
-        str(v["wired"]), str(v["wireless"]),
-    ])
-    rrdtool("update", RRD_FILE, "N:" + values)
+    if "vpn" not in _rrd_ds(RRD_FILE):   # router.rrd made before VPN clients were counted
+        rrdtool("tune", RRD_FILE, f"DS:vpn:GAUGE:{HEARTBEAT}:0:U")
+    fields = {"rx": f(v["rx"], True), "tx": f(v["tx"], True), "cpu": f(v["cpu"]),
+              "mem_used": f(v["mem_used"], True), "mem_total": f(v["mem_total"], True),
+              "wired": str(v["wired"]), "wireless": str(v["wireless"]), "vpn": str(v["vpn"])}
+    rrdtool("update", RRD_FILE, "--template", ":".join(fields), "N:" + ":".join(fields.values()))
     rrdtool("update", POE_RRD_FILE, f"N:{f(v['poe'])}:{f(v['poe_budget'])}")
     update_poe_ports_rrd(v)
     update_ap_rrd(v)
@@ -1195,9 +1198,19 @@ def graph_defs(name, period="day"):
             "GPRINT:wl:%7.0lf", "GPRINT:wa:%9.1lf", "GPRINT:wp:%9.0lf\\n",
             f"AREA:l{GREEN}B0:Wireless :STACK",
             "GPRINT:ll:%7.0lf", "GPRINT:la:%9.1lf", "GPRINT:lp:%9.0lf\\n",
+        ] + ([
+            f"DEF:v={r}:vpn:AVERAGE", f"DEF:vm={r}:vpn:MAX",
+            "VDEF:vl=v,LAST", "VDEF:va=v,AVERAGE", "VDEF:vp=vm,MAXIMUM",
+            f"AREA:v{PURPLE}B0:VPN      :STACK",
+            "GPRINT:vl:%7.0lf", "GPRINT:va:%9.1lf", "GPRINT:vp:%9.0lf\\n",
+            "CDEF:allv=all,v,ADDNAN", "CDEF:allvm=allm,vm,ADDNAN",
+            "VDEF:avl=allv,LAST", "VDEF:ava=allv,AVERAGE", "VDEF:avp=allvm,MAXIMUM",
+            "COMMENT:All       ",
+            "GPRINT:avl:%7.0lf", "GPRINT:ava:%9.1lf", "GPRINT:avp:%9.0lf\\n",
+        ] if "vpn" in _rrd_ds(RRD_FILE) else [
             "COMMENT:All       ",
             "GPRINT:al:%7.0lf", "GPRINT:aa:%9.1lf", "GPRINT:ap:%9.0lf\\n",
-        ]
+        ])
     if name == "flows":
         q = FLOWS_RRD_FILE.replace(":", "\\:")
         lines = ["--vertical-label", "flows per 5 min", "--lower-limit", "0", "--units-exponent", "0"], []
@@ -1624,7 +1637,7 @@ def print_summary(v):
     na = "not available (see the warning above)"
     print("  WAN counters: " + ("found" if v["gateways"] else "NOT found"))
     print(f"  CPU: {v['cpu']}%   memory used: {int((v['mem_used'] or 0) / 1e6)} MB")
-    print(f"  clients: {v['wired']} wired, {v['wireless']} wireless")
+    print(f"  clients: {v['wired']} wired, {v['wireless']} wireless, {v['vpn']} VPN")
     print(f"  devices: {sum(v['devices'].values())}   ports: {v['ports_total']} "
           f"({v['ports_used']} used, {v['ports_total'] - v['ports_used']} free)")
     ports = ", ".join(f"{v['poe_port_names'][ds][2]} {w:.1f} W"

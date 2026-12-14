@@ -20,7 +20,8 @@ draws nine graphs:
   gateway already has (up to about a year), so it doesn't start empty.
 - **CPU**: total CPU usage in %
 - **Memory**: used vs total
-- **Clients**: wired and wireless, stacked
+- **Clients**: wired, wireless and VPN (VPN server clients and Teleport),
+  stacked
 - **PoE**: watts per PoE port, stacked, with the total as a line, the
   switch's budget as a dashed line and the energy (kWh) used over the
   period. Ports are labelled with the name you gave them in UniFi.
