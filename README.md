@@ -9,6 +9,9 @@ draws nine graphs:
 
 - **Bandwidth**: WAN download and upload in bits/s, with current, average
   and peak, and the total data (GB) for the period shown
+  If you tell it your internet speed (the installer asks, e.g. `250/250`),
+  the graph also shows your line's limit as a dashed line and how much of
+  it you use, on average and at peak, in percent.
 - **Access points**: traffic through each UniFi access point in bits/s,
   stacked, with current, average, peak and total GB per AP for the period.
   Labelled with the AP names from UniFi; a new AP is added automatically.
@@ -70,6 +73,10 @@ draws the first graphs. At the end it prints the page address, e.g.
 settings, API key, collected data and Apache config are kept: the
 Apache config is only written on the first install, so your own changes
 to it stay.
+
+**Internet speed:** set `INTERNET_DOWN_MBIT` and `INTERNET_UP_MBIT` in
+`/etc/unifi-rrd/unifi-rrd.conf` (0 = not set), or run `install.sh
+--reconfigure`.
 
 **Changing settings:** run `install.sh --reconfigure`, or edit
 `/etc/unifi-rrd/unifi-rrd.conf` directly.

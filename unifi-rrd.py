@@ -46,6 +46,12 @@ USAGE_RRD_FILE = ""   # empty: usage.rrd next to RRD_FILE
 # PoE budget in watts, used only if the switch doesn't report one.
 # 60 for a US-8-60W. Set to None to draw no budget line.
 POE_BUDGET = 60
+
+# Your internet plan's speed in Mbit/s (for example 250 and 250). The
+# bandwidth graph then shows the line's limit and how much of it you use.
+# 0 = not set.
+INTERNET_DOWN_MBIT = 0
+INTERNET_UP_MBIT = 0
 WEB_DIR = "/var/www/unifi-rrd"
 TITLE = "Router"
 
@@ -1138,10 +1144,39 @@ PORT_COLORS = ["#2563EB", "#16A34A", "#EA580C", "#9333EA", "#0891B2",
                "#DB2777", "#CA8A04", "#4B5563"]
 
 
+def _speed_defs():
+    """Extra lines for the bandwidth graph when the plan's speed is set: the
+    limit as a dashed line, and the share of it used (average and peak)."""
+    down, up = INTERNET_DOWN_MBIT or 0, INTERNET_UP_MBIT or 0
+    if not (down or up):
+        return []
+    d = ["COMMENT:\\s"]
+    if down == up:
+        d.append(f"HRULE:{down * 1000000}{RED}:Your line {down}/{up} Mbit/s:dashes")
+    else:
+        if down:
+            d.append(f"HRULE:{down * 1000000}{BLUE}:Download limit {down} Mbit/s:dashes")
+        if up:
+            d.append(f"HRULE:{up * 1000000}{ORANGE}:Upload limit {up} Mbit/s:dashes")
+    d.append("COMMENT:\\n")
+    for key, mbit, label in (("rx", down, "Download"), ("tx", up, "Upload  ")):
+        if not mbit:
+            continue
+        d += [f"CDEF:{key}u={key}b,{mbit * 1000000},/,100,*",
+              f"CDEF:{key}um={key}mb,{mbit * 1000000},/,100,*",
+              f"VDEF:{key}ua={key}u,AVERAGE", f"VDEF:{key}up={key}um,MAXIMUM",
+              f"COMMENT:{label} uses",
+              f"GPRINT:{key}ua:%5.1lf%% of the line on average,",
+              f"GPRINT:{key}up:%5.1lf%% at peak\\n"]
+    return d
+
+
 def graph_defs(name, period="day"):
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
-        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], [
+        limit = max(INTERNET_DOWN_MBIT or 0, INTERNET_UP_MBIT or 0)
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"] + (
+            ["--upper-limit", str(limit * 1000000)] if limit else []), [
             f"DEF:rx={r}:rx:AVERAGE", f"DEF:tx={r}:tx:AVERAGE",
             f"DEF:rxm={r}:rx:MAX", f"DEF:txm={r}:tx:MAX",
             "CDEF:rxb=rx,8,*", "CDEF:txb=tx,8,*",
@@ -1161,7 +1196,7 @@ def graph_defs(name, period="day"):
             "GPRINT:txp:%7.2lf %sb/s", "GPRINT:txt:%8.2lf GB\\n",
             "COMMENT:\\s",
             "GPRINT:allt:Total data, download + upload\\: %.2lf GB\\r",
-        ]
+        ] + _speed_defs()
     if name == "cpu":
         return ["--vertical-label", "percent", "--lower-limit", "0",
                 "--upper-limit", "100", "--rigid"], [
@@ -1599,6 +1634,7 @@ CONFIG_KEYS = {
     "RRD_FILE": str, "POE_RRD_FILE": str, "FLOWS_RRD_FILE": str,
     "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "USAGE_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
+    "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
 

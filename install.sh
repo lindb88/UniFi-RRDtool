@@ -135,6 +135,28 @@ else
     fi
 fi
 
+say "     Internet speed (optional)"
+OLD_DOWN=$(sed -n 's/^INTERNET_DOWN_MBIT *= *//p' "$CONF")
+OLD_UP=$(sed -n 's/^INTERNET_UP_MBIT *= *//p' "$CONF")
+if grep -q '^INTERNET_DOWN_MBIT' "$CONF" && [ "$RECONF" = no ]; then
+    if [ "${OLD_DOWN:-0}" = 0 ] && [ "${OLD_UP:-0}" = 0 ]; then
+        echo "Keeping: not set (run with --reconfigure to change)"
+    else
+        echo "Keeping: $OLD_DOWN/$OLD_UP Mbit/s (run with --reconfigure to change)"
+    fi
+else
+    OLD_SPEED=""
+    [ "${OLD_DOWN:-0}" != 0 ] && OLD_SPEED="$OLD_DOWN/$OLD_UP"
+    ask "Your internet speed in Mbit/s as download/upload (e.g. 250/250), or Enter to skip" "$OLD_SPEED"
+    DOWN=${REPLY%%/*}
+    case $REPLY in */*) UP=${REPLY#*/} ;; *) UP=$DOWN ;; esac
+    DOWN=$(printf '%s' "$DOWN" | tr -cd 0-9); UP=$(printf '%s' "$UP" | tr -cd 0-9)
+    grep -Ev '^INTERNET_(DOWN|UP)_MBIT' "$CONF" > "$CONF.tmp"
+    { cat "$CONF.tmp"; echo "INTERNET_DOWN_MBIT = ${DOWN:-0}"; echo "INTERNET_UP_MBIT = ${UP:-0}"; } > "$CONF"
+    rm -f "$CONF.tmp"
+    if [ "${DOWN:-0}" = 0 ] && [ "${UP:-0}" = 0 ]; then echo "Skipped."; else echo "Saved: ${DOWN:-0}/${UP:-0} Mbit/s"; fi
+fi
+
 say "4/6  Testing the connection to the router"
 if ! runuser -u "$USER_NAME" -- "$BIN" --check; then
     die "the test failed; fix the problem above, then run: sh $0 --reconfigure"
