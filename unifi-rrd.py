@@ -52,6 +52,10 @@ POE_BUDGET = 60
 # 0 = not set.
 INTERNET_DOWN_MBIT = 0
 INTERNET_UP_MBIT = 0
+
+# Latency is measured by pinging this address from this server every run.
+# Empty = use UniFi's own figure (a long average, so it hardly moves).
+PING_TARGET = "1.1.1.1"
 WEB_DIR = "/var/www/unifi-rrd"
 TITLE = "Router"
 
@@ -353,6 +357,11 @@ def collect(key):
         v["rx"], v["tx"] = rx, tx
     if v["switches"] and v["poe_budget"] is None and POE_BUDGET:
         v["poe_budget"] = float(POE_BUDGET)
+    # Live latency: ping from this server (UniFi's own figure barely moves).
+    lat, loss = ping(PING_TARGET)
+    v["loss"] = loss
+    if loss is not None:
+        v["latency"] = lat   # None when every ping was lost
     return v
 
 
@@ -529,14 +538,20 @@ def _sites(key):
     return [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
 
 
-def traffic_id_bytes(key, sites, start, end):
-    """[download, upload] bytes that Traffic Identification saw in [start, end)."""
+INTERNAL_CATEGORIES = {18, 19, 20}   # "Network protocols": often traffic inside your own network
+
+
+def traffic_id_bytes(key, sites, start, end, exclude=()):
+    """[download, upload] bytes that Traffic Identification saw in [start, end),
+    leaving out the app categories in exclude."""
     rx = tx = 0
     for site in sites:
         path = (f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic"
                 f"?start={int(start * 1000)}&end={int(end * 1000) - 1}&includeUnidentified=true")
         ans = get_json(path, key)
         for app in (ans.get("total_usage_by_app") or []) if isinstance(ans, dict) else []:
+            if app.get("category") in exclude:
+                continue
             rx += num(app.get("bytes_received")) or 0
             tx += num(app.get("bytes_transmitted")) or 0
     return [rx, tx]
@@ -621,19 +636,27 @@ def fill_history(key, v, st, days):
             fill["note"] = (f"waiting for a full day of counting to compare with "
                             f"({c[2] / 3600:.0f} of 24 hours so far)")
             return
-        ti = traffic_id_bytes(key, sites, c[3], now)
         wan = c[:2]
-        if sum(ti) <= 0:
+        # Try all identified traffic, and the same without "Network protocols",
+        # which can be traffic between your own networks that never reaches
+        # the internet. Use whichever matches the WAN count best, if either is close.
+        tries = []
+        for excl in ((), sorted(INTERNAL_CATEGORIES)):
+            ti = traffic_id_bytes(key, sites, c[3], now, excl)
+            if sum(ti) > 0 and sum(wan) > 0:
+                tries.append((abs(1 - sum(ti) / sum(wan)), sum(ti) / sum(wan), ti, excl))
+        if not tries:
             fill.update(status="skipped", note="Traffic Identification has no data (is it turned on?)")
             return
-        ratio = sum(ti) / sum(wan) if sum(wan) else 0
+        _, ratio, ti, excl = min(tries)
         if not FILL_MIN_RATIO <= ratio <= FILL_MAX_RATIO:
+            seen = " and ".join(f"{r:.0%}" for _, r, _, _ in tries)
             fill.update(status="skipped",
                         note=f"Traffic Identification differs too much from the counted WAN "
-                             f"traffic ({ratio:.0%} of it), so earlier days are not estimated")
+                             f"traffic ({seen} of it), so earlier days are not estimated")
             return
         fill.update(status="filling", factor=[wan[0] / ti[0] if ti[0] else 1, wan[1] / ti[1] if ti[1] else 1],
-                    ratio=ratio, next=_local_day(now - FILL_DAYS * 86400), empty=0)
+                    ratio=ratio, exclude=list(excl), next=_local_day(now - FILL_DAYS * 86400), empty=0)
         hist = _usage_path("usage-history.rrd")
         if not os.path.exists(hist):
             rrdtool("create", hist, "--step", 86400, "--start", int(_day_start(fill["next"])) - 86400,
@@ -647,7 +670,7 @@ def fill_history(key, v, st, days):
         day = fill["next"]
         a = _day_start(day)
         b = _day_start((datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat())
-        ti = traffic_id_bytes(key, sites, a, b)
+        ti = traffic_id_bytes(key, sites, a, b, fill.get("exclude") or ())
         if sum(ti) > 0:
             est = [ti[0] * fill["factor"][0], ti[1] * fill["factor"][1]]
             days[day] = [est[0], est[1], "estimate"]
@@ -660,7 +683,7 @@ def fill_history(key, v, st, days):
         # The first day itself: estimate the hours before counting started.
         a = _day_start(first_day)
         if st["first"] - a > 60:
-            ti = traffic_id_bytes(key, sites, a, st["first"])
+            ti = traffic_id_bytes(key, sites, a, st["first"], fill.get("exclude") or ())
             if sum(ti) > 0:
                 day = days.setdefault(first_day, [0, 0, "counted"])
                 day[0] += ti[0] * fill["factor"][0]
@@ -989,7 +1012,9 @@ def active_graphs():
 
 def rrdtool(*args):
     try:
+        # English dates and decimal points on the graphs; UTF-8 for names like "Läslampa".
         r = subprocess.run(["rrdtool", *map(str, args)], capture_output=True,
+                           env=dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8"),
                            text=True, timeout=120)
     except FileNotFoundError:
         raise Fail("rrdtool is not installed (apt install rrdtool)")
@@ -1154,13 +1179,36 @@ def create_internet_rrd():
             f"DS:latency:GAUGE:{HEARTBEAT}:0:U",  # ms
             f"DS:up:GAUGE:{HEARTBEAT}:0:100",     # 100 = internet up, 0 = down
             f"DS:drops:DERIVE:{HEARTBEAT}:0:U",   # UniFi's connection-drop counter
+            f"DS:loss:GAUGE:{HEARTBEAT}:0:100",   # ping packet loss, %
             *_rras())
+
+
+def ping(target, count=5):
+    """(average ms, packet loss %) from the system's ping, or (None, None)."""
+    if not target:
+        return None, None
+    try:
+        r = subprocess.run(["ping", "-c", str(count), "-q", target], capture_output=True,
+                           text=True, timeout=count * 2 + 10,
+                           env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None, None
+    loss = re.search(r"([\d.]+)% packet loss", r.stdout)
+    rtt = re.search(r"= [\d.]+/([\d.]+)/", r.stdout)   # min/avg/max on Linux and OpenBSD
+    loss = float(loss.group(1)) if loss else None
+    if loss is None:
+        return None, None
+    return (float(rtt.group(1)) if rtt else None), loss
 
 
 def update_internet_rrd(v):
     f = lambda x: "U" if x is None else f"{x:.2f}"
-    rrdtool("update", INTERNET_RRD_FILE,
-            f"N:{f(v['latency'])}:{f(v['internet_up'])}:{'U' if v['drops'] is None else int(v['drops'])}")
+    if "loss" not in _rrd_ds(INTERNET_RRD_FILE):   # internet.rrd from before ping was used
+        rrdtool("tune", INTERNET_RRD_FILE, f"DS:loss:GAUGE:{HEARTBEAT}:0:100")
+    fields = {"latency": f(v["latency"]), "up": f(v["internet_up"]),
+              "drops": "U" if v["drops"] is None else str(int(v["drops"])),
+              "loss": f(v.get("loss"))}
+    rrdtool("update", INTERNET_RRD_FILE, "--template", ":".join(fields), "N:" + ":".join(fields.values()))
 
 
 def create_apps_rrd():
@@ -1268,9 +1316,8 @@ def _usage_defs(q, step):
 def graph_defs(name, period="day"):
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
-        limit = max(INTERNET_DOWN_MBIT or 0, INTERNET_UP_MBIT or 0)
-        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"] + (
-            ["--upper-limit", str(limit * 1000000)] if limit else []), [
+        # The axis follows the traffic; the line's limit shows when traffic gets near it.
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], [
             f"DEF:rx={r}:rx:AVERAGE", f"DEF:tx={r}:tx:AVERAGE",
             f"DEF:rxm={r}:rx:MAX", f"DEF:txm={r}:tx:MAX",
             "CDEF:rxb=rx,8,*", "CDEF:txb=tx,8,*",
@@ -1462,13 +1509,21 @@ def graph_defs(name, period="day"):
         return opts, d
     if name == "latency":
         q = INTERNET_RRD_FILE.replace(":", "\\:")
-        return ["--vertical-label", "milliseconds", "--lower-limit", "0", "--units-exponent", "0"], [
+        target = f"ping to {PING_TARGET}" if PING_TARGET else "as UniFi measures it"
+        d = [
             f"DEF:l={q}:latency:AVERAGE", f"DEF:lm={q}:latency:MAX",
             "VDEF:ll=l,LAST", "VDEF:la=l,AVERAGE", "VDEF:lp=lm,MAXIMUM",
             "COMMENT:             Current   Average      Peak\\n",
             f"LINE1.5:l{BLUE}:Latency  ",
-            "GPRINT:ll:%6.0lf ms", "GPRINT:la:%6.1lf ms", "GPRINT:lp:%6.0lf ms\\n",
+            "GPRINT:ll:%6.1lf ms", "GPRINT:la:%6.1lf ms", "GPRINT:lp:%6.1lf ms\\n",
         ]
+        if "loss" in _rrd_ds(INTERNET_RRD_FILE):
+            d += [f"DEF:x={q}:loss:AVERAGE", f"DEF:xm={q}:loss:MAX",
+                  "VDEF:xl=x,LAST", "VDEF:xa=x,AVERAGE", "VDEF:xp=xm,MAXIMUM",
+                  "COMMENT:Packet loss",
+                  "GPRINT:xl:%5.0lf %%  ", "GPRINT:xa:%6.1lf %%  ", "GPRINT:xp:%6.0lf %%\\n"]
+        d += ["COMMENT:\\s", f"COMMENT:Measured by {target}\\r"]
+        return ["--vertical-label", "milliseconds", "--lower-limit", "0", "--units-exponent", "0"], d
     if name == "availability":
         q = INTERNET_RRD_FILE.replace(":", "\\:")
         return ["--vertical-label", "percent", "--lower-limit", "0",
@@ -1494,6 +1549,9 @@ def graph_defs(name, period="day"):
         for i, (g, label, col, _) in enumerate(APP_GROUPS):
             d += [f"AREA:{g}b{col}C0:{label:<18}" + (":STACK" if i else ""),
                   f"GPRINT:{g}a:%7.2lf %sb/s", f"GPRINT:{g}t:%8.2lf GB\\n"]
+        d += ["COMMENT:\\s",
+              "COMMENT:All traffic the gateway identifies, also between your own networks,\\l",
+              "COMMENT:so it can be more than what goes over the internet line.\\l"]
         return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
     if name == "poe":
         q = POE_RRD_FILE.replace(":", "\\:")
@@ -1538,7 +1596,7 @@ def draw(name, label, period, period_label, seconds):
             "--start", f"end-{seconds}", "--end", "now",
             "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
             "--title", f"{TITLE} {label}, last {period_label.lower()}",
-            "--slope-mode", "--border", "0",
+            "--slope-mode", "--border", "0", "--disable-rrdtool-tag",
             "--font", "DEFAULT:8:DejaVu Sans Mono",
             *COLORS, *opts, *defs)
     os.replace(tmp, out)
@@ -1730,7 +1788,7 @@ CONFIG_KEYS = {
     "RRD_FILE": str, "POE_RRD_FILE": str, "FLOWS_RRD_FILE": str,
     "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "USAGE_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
-    "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int,
+    "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int, "PING_TARGET": str,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
 
@@ -1778,7 +1836,9 @@ def print_summary(v):
                                                  if v["aps"] else ""))
     print(f"  PoE: {v['poe']} W on {v['switches']} switch(es)" + (f" ({ports})" if ports else ""))
     print("  internet: " + {100: "up", 0: "DOWN"}.get(v["internet_up"], "unknown")
-          + f", latency {v['latency']} ms")
+          + f", latency {v['latency']} ms"
+          + (f", packet loss {v['loss']:g}% (ping {PING_TARGET})" if v.get("loss") is not None else
+             " (from UniFi; ping did not work)" if PING_TARGET else " (from UniFi)"))
     print("  top apps, last 5 min: " + (", ".join(
         f"{k} {n} MB" for k, n in sorted(apps.items(), key=lambda x: -x[1])[:3]) if apps else na))
     u = v.get("data_usage")

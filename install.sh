@@ -41,8 +41,8 @@ RECONF=no
 [ "$(id -u)" = 0 ] || die "run this as root: first 'su -' (with the dash), then 'sh $0'"
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
 
-say "1/6  Installing packages (rrdtool, apache2, python3)"
-apt-get install -y rrdtool apache2 python3 fonts-dejavu-core >/dev/null
+say "1/6  Installing packages (rrdtool, apache2, python3, ping)"
+apt-get install -y rrdtool apache2 python3 fonts-dejavu-core iputils-ping >/dev/null
 echo "ok"
 
 say "2/6  User and folders"

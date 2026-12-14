@@ -10,7 +10,8 @@ draws nine graphs:
 - **Bandwidth**: WAN download and upload in bits/s, with current, average
   and peak, and the total data (GB) for the period shown
   If you tell it your internet speed (the installer asks, e.g. `250/250`),
-  the graph also shows your line's limit as a dashed line and how much of
+  the graph also shows your line's limit as a dashed line (once traffic
+  gets near it; the axis follows your traffic) and how much of
   it you use, on average and at peak, in percent.
 - **Access points**: traffic through each UniFi access point in bits/s,
   stacked, with current, average, peak and total GB per AP for the period.
@@ -31,74 +32,19 @@ draws nine graphs:
 - **Blocked flows**: blocked traffic per 5 minutes from Insights > Flows,
   stacked by risk level (low, medium, high) with a total line, and the total
   count for the period.
-- **Internet latency**: ping time to the internet as UniFi measures it (ms),
-  with average and peak
+- **Internet latency**: average ping time from this server to `1.1.1.1`
+  (5 pings each run), with packet loss. Set `PING_TARGET` to ping something
+  else, or to nothing to use UniFi's own figure, which is a long average
+  and hardly moves.
 - **Internet availability**: green while the internet is up, red while it's
   down, with availability % and UniFi's count of connection drops for the
   period
 - **Top apps**: traffic by category (Streaming, Web, Social, Games, Calls &
   messaging, File transfer/P2P, Network protocols, Unknown, Other), stacked,
   with average bits/s and total GB per category. Needs Traffic
-  Identification (DPI) turned on in UniFi.
-
-Above the graphs, a status box shows how many UniFi devices you have
-(gateways, switches, access points) and the ports on all of them: total,
-used (link up) and free.
-
-The main page (`index.html`) shows the last day. It links to the month,
-quarter and year pages.
-
-## Install
-
-On the Debian server:
-
-```
-git clone https://github.com/lindb88/UniFi-RRDtool.git
-su -                                   # become root (the dash matters)
-sh /home/YOU/UniFi-RRDtool/install.sh  # the folder you cloned into
-```
-
-The installer asks three things: the router's address, the API key and a
-page title. Make the API key first in UniFi Network under
-**Settings > Control Plane > Integrations**.
-
-Everything else is automatic: it installs rrdtool and Apache if they're
-missing, creates the `unifi-rrd` user and folders, fetches the router's
-certificate fingerprint, tests the connection, sets up cron and Apache, and
-draws the first graphs. At the end it prints the page address, e.g.
-`http://192.168.1.10/router/`.
-
-**Upgrading:** `git pull` in the folder, then run `install.sh` again. Your
-settings, API key, collected data and Apache config are kept: the
-Apache config is only written on the first install, so your own changes
-to it stay.
-
-**Internet speed:** set `INTERNET_DOWN_MBIT` and `INTERNET_UP_MBIT` in
-`/etc/unifi-rrd/unifi-rrd.conf` (0 = not set), or run `install.sh
---reconfigure`.
-
-**Changing settings:** run `install.sh --reconfigure`, or edit
-`/etc/unifi-rrd/unifi-rrd.conf` directly.
-
-The Apache config allows only private (LAN) addresses; edit
-`/etc/apache2/conf-available/unifi-rrd.conf` to change that. The graphs
-fill in as data arrives: the bandwidth line needs two runs (10 minutes)
-before it shows anything.
-
-## Install on OpenBSD
-
-```
-git clone https://github.com/lindb88/UniFi-RRDtool.git
-doas sh UniFi-RRDtool/install-openbsd.sh
-```
-
-(`install.sh` also works: on OpenBSD it hands over to `install-openbsd.sh`.)
-It asks the same three questions and then:
-
-- installs `python3` and `rrdtool` with `pkg_add`
-- creates the `_unifirrd` user, `/var/db/unifi-rrd` for the data and
-  `/var/www/unifi-rrd` for the pages
-- installs a cron job in `_unifirrd`'s crontab (`crontab -u _unifirrd -l`)
+  Identification (DPI) turned on in UniFi. It counts all traffic the
+  gateway identifies, also between your own networks, so it can be more
+  than what goes over the internet line.
 - **httpd:** if there is no `/etc/httpd.conf`, writes one that serves the
   pages at `/router/` and starts httpd. If you already have one, it is
   left alone, and the installer prints the two `location` blocks to paste
@@ -168,7 +114,8 @@ pairing times out, check that your network's MTU is 1500.
   history they keep: Traffic Identification. That measures the clients'
   traffic as the gateway recognised it, not the WAN port, so it is first
   compared with what the script itself has counted over its first full day
-  (the same hours on both sides). If the two are within 80–125% of each other, up to a year of earlier days is filled
+  (the same hours on both sides). If the two are within 80–125% of each other (with or without the "Network
+  protocols" category, which is often traffic inside your own network), up to a year of earlier days is filled
   in, scaled by their ratio (`usage-history.rrd`); otherwise nothing is
   filled in and the reason is shown. Filling in runs a little each run, so
   it can take half an hour, and starts after a full day of counting. To redo it, delete `usage.state`.
