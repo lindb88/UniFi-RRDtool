@@ -12,6 +12,12 @@ draws nine graphs:
 - **Access points**: traffic through each UniFi access point in bits/s,
   stacked, with current, average, peak and total GB per AP for the period.
   Labelled with the AP names from UniFi; a new AP is added automatically.
+- **Data usage**: WAN download and upload taken from the gateway's own
+  usage reports, the same numbers UniFi shows. Hourly bars on the day page,
+  daily bars on the month, quarter and year pages, with totals for the
+  period. A box at the top shows today, yesterday, this month and last
+  month. On the first run the graph is filled in with the history the
+  gateway already has (up to about a year), so it doesn't start empty.
 - **CPU**: total CPU usage in %
 - **Memory**: used vs total
 - **Clients**: wired and wireless, stacked
@@ -148,6 +154,12 @@ pairing times out, check that your network's MTU is 1500.
 - **PoE** is kept in its own file, `/var/lib/unifi-rrd/poe.rrd`, with the
   same steps. The budget comes from the switch; if it reports none,
   `POE_BUDGET` at the top of the script (60 W) is used.
+- **Data usage** (`usage.rrd`, hourly for ~62 days and daily for ~5
+  years) comes from `stat/report/hourly.site` and `daily.site`
+  (`wan-rx_bytes`, `wan-tx_bytes`, plus `wan2-` for a second WAN). Each
+  run adds the hours finished since the last one. How far back the
+  back-fill reaches depends on the gateway's data retention setting. To
+  back-fill again, delete `usage.rrd` and `usage.rrd.state`.
 - **Access points** are kept in `aps.rrd` as bytes per second per AP,
   names in `ap-names.json`. Many APs (for example the U6-LR and UAP-AC-Lite)
   report no byte totals at the top level, so the script uses a running

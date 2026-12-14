@@ -41,6 +41,7 @@ POE_RRD_FILE = "/var/lib/unifi-rrd/poe.rrd"
 FLOWS_RRD_FILE = "/var/lib/unifi-rrd/flows.rrd"
 INTERNET_RRD_FILE = "/var/lib/unifi-rrd/internet.rrd"
 APPS_RRD_FILE = "/var/lib/unifi-rrd/apps.rrd"
+USAGE_RRD_FILE = ""   # empty: usage.rrd next to RRD_FILE
 
 # PoE budget in watts, used only if the switch doesn't report one.
 # 60 for a US-8-60W. Set to None to draw no budget line.
@@ -99,6 +100,7 @@ PERIODS = [
 GRAPHS = [
     ("bandwidth", "Bandwidth"),
     ("aps", "Access points"),
+    ("usage", "Data usage over time"),
     ("cpu", "CPU"),
     ("memory", "Memory"),
     ("clients", "Clients"),
@@ -473,6 +475,155 @@ def collect_apps(key, sites=None, commit=True):
     return out
 
 
+# ------------------------------------------------------------ data usage --
+# WAN data usage from the gateway's own reports (stat/report), the data
+# UniFi's own usage charts use: hourly for recent days, daily for longer.
+# On the first run the RRD is back-filled with the history the gateway
+# already keeps, so the graph does not start empty.
+
+USAGE_BACKFILL_DAYS = 370
+USAGE_HEARTBEAT = 2 * 86400   # back-filled daily rows must cover whole days
+WAN_RX = ("wan-rx_bytes", "wan2-rx_bytes")
+WAN_TX = ("wan-tx_bytes", "wan2-tx_bytes")
+
+
+def _usage_rrd():
+    return USAGE_RRD_FILE or os.path.join(os.path.dirname(RRD_FILE), "usage.rrd")
+
+
+def _sites(key):
+    return [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
+
+
+def get_report(key, sites, interval, start, end):
+    """{interval start (unix s): [rx bytes, tx bytes]} from the gateway's
+    'hourly' or 'daily' site reports, added up over all sites."""
+    out, seen = {}, False
+    for site in sites:
+        path = f"/proxy/network/api/s/{urllib.parse.quote(site, safe='')}/stat/report/{interval}.site"
+        try:
+            ans = get_json(path, key, post={"attrs": ["time", *WAN_RX, *WAN_TX],
+                                            "start": int(start * 1000), "end": int(end * 1000)})
+        except Fail as e:
+            raise Fail(f"data usage: {e}")
+        meta = (ans.get("meta") or {}) if isinstance(ans, dict) else {}
+        if meta.get("rc") != "ok":
+            raise Fail("data usage: report refused: " + str(meta.get("msg") or meta.get("rc") or "no reason"))
+        for row in ans.get("data") or []:
+            t = num(row.get("time"))
+            if t is None:
+                continue
+            if any(k in row for k in WAN_RX + WAN_TX):
+                seen = True
+            cur = out.setdefault(int(t // 1000), [0, 0])
+            cur[0] += sum(num(row.get(k)) or 0 for k in WAN_RX)
+            cur[1] += sum(num(row.get(k)) or 0 for k in WAN_TX)
+    if out and not seen:
+        raise Fail("data usage: the gateway's reports have no WAN byte counts")
+    return out
+
+
+def update_usage(key):
+    """Add the finished hours since the last run to usage.rrd (back-filling
+    it from the gateway's history the first time)."""
+    path = _usage_rrd()
+    state_file = path + ".state"
+    now = int(time.time())
+    hour_now = now // 3600 * 3600
+    sites = _sites(key)
+    rows = []   # (end of interval, rx bytes/s, tx bytes/s)
+    if not os.path.exists(path):
+        hourly = get_report(key, sites, "hourly", now - 14 * 86400, now)
+        first_hour = min(hourly) if hourly else hour_now
+        start_day = (now // 86400 - USAGE_BACKFILL_DAYS) * 86400
+        daily = get_report(key, sites, "daily", start_day, first_hour)
+        for d in sorted(daily):
+            if d + 86400 <= first_hour:
+                rows.append((d + 86400, daily[d][0] / 86400, daily[d][1] / 86400))
+        for h in sorted(hourly):
+            if h + 3600 <= hour_now:
+                rows.append((h + 3600, hourly[h][0] / 3600, hourly[h][1] / 3600))
+        rrdtool("create", path, "--step", 3600, "--start", start_day - 86400, "--no-overwrite",
+                f"DS:rx:GAUGE:{USAGE_HEARTBEAT}:0:U", f"DS:tx:GAUGE:{USAGE_HEARTBEAT}:0:U",
+                "RRA:AVERAGE:0.5:1:1500",     # hourly for ~62 days
+                "RRA:AVERAGE:0.5:24:1900")    # daily for ~5 years
+    else:
+        try:
+            with open(state_file) as fh:
+                last = int(json.load(fh)["last"])
+        except (OSError, ValueError, KeyError, TypeError):
+            last = hour_now - 3 * 3600
+        since = max(last, now - 2 * 86400)
+        hourly = get_report(key, sites, "hourly", since - 3600, now)
+        for h in sorted(hourly):
+            if last < h + 3600 <= hour_now:
+                rows.append((h + 3600, hourly[h][0] / 3600, hourly[h][1] / 3600))
+    for i in range(0, len(rows), 500):
+        rrdtool("update", path, "--skip-past-updates",
+                *[f"{t}:{rx:.3f}:{tx:.3f}" for t, rx, tx in rows[i:i + 500]])
+    if rows:
+        with open(state_file + ".tmp", "w") as fh:
+            json.dump({"last": rows[-1][0]}, fh)
+        os.replace(state_file + ".tmp", state_file)
+    return len(rows)
+
+
+def usage_summary(key):
+    """Bytes [down, up] for today, yesterday, this month and last month, in
+    local time, from the gateway's reports."""
+    now = datetime.datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday = midnight - datetime.timedelta(days=1)
+    month = midnight.replace(day=1)
+    last_month = (month - datetime.timedelta(days=1)).replace(day=1)
+    sites = _sites(key)
+    hourly = get_report(key, sites, "hourly", yesterday.timestamp(), now.timestamp())
+    daily = get_report(key, sites, "daily", last_month.timestamp(), midnight.timestamp())
+
+    def total(rows, a, b):
+        t = [0, 0]
+        for ts, (rx, tx) in rows.items():
+            if a.timestamp() <= ts < b.timestamp():
+                t[0] += rx
+                t[1] += tx
+        return t
+    today = total(hourly, midnight, now + datetime.timedelta(hours=1))
+    yday = total(daily, yesterday, midnight) if any(
+        yesterday.timestamp() <= t < midnight.timestamp() for t in daily) else total(hourly, yesterday, midnight)
+    this_m = total(daily, month, midnight)
+    this_m = [this_m[0] + today[0], this_m[1] + today[1]]
+    return {"today": today, "yesterday": yday, "this_month": this_m,
+            "last_month": total(daily, last_month, month),
+            "month": month.strftime("%B"), "last_month_name": last_month.strftime("%B"),
+            "time": int(time.time())}
+
+
+def save_usage_summary(summary):
+    path = os.path.join(os.path.dirname(_usage_rrd()), "usage.json")
+    with open(path + ".tmp", "w") as fh:
+        json.dump(summary, fh)
+    os.replace(path + ".tmp", path)
+
+
+def fmt_bytes(b):
+    return f"{b / 1e12:.2f} TB" if b >= 1e12 else f"{b / 1e9:.1f} GB"
+
+
+def usage_html():
+    try:
+        with open(os.path.join(os.path.dirname(_usage_rrd()), "usage.json")) as fh:
+            u = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    tiles = [("Today", u["today"]), ("Yesterday", u["yesterday"]),
+             (u.get("month", "This month"), u["this_month"]),
+             (u.get("last_month_name", "Last month"), u["last_month"])]
+    return ('<section><h2>Data usage</h2><div class="status">' + "".join(
+        f'<div><b>{fmt_bytes(rx + tx)}</b><span>{html.escape(name)}</span>'
+        f'<small>&darr; {fmt_bytes(rx)} &nbsp; &uarr; {fmt_bytes(tx)}</small></div>'
+        for name, (rx, tx) in tiles) + "</div></section>")
+
+
 # --------------------------------------------------------- IKEA DIRIGERA --
 # Read-only. After pairing, the script only ever sends GET requests to the
 # hub: it reads power, on/off, sensor values and battery, and never switches
@@ -731,7 +882,9 @@ def _rrd_ds(path):
 
 def active_graphs():
     """The router graphs, plus the IKEA graphs that have data."""
-    graphs = [g for g in GRAPHS if g[0] != "aps" or os.path.exists(_ap_rrd())]
+    graphs = [g for g in GRAPHS
+              if (g[0] != "aps" or os.path.exists(_ap_rrd()))
+              and (g[0] != "usage" or os.path.exists(_usage_rrd()))]
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -982,7 +1135,7 @@ PORT_COLORS = ["#2563EB", "#16A34A", "#EA580C", "#9333EA", "#0891B2",
                "#DB2777", "#CA8A04", "#4B5563"]
 
 
-def graph_defs(name):
+def graph_defs(name, period="day"):
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
         return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], [
@@ -1068,6 +1221,26 @@ def graph_defs(name):
               "GPRINT:alll:%7.0lf", "GPRINT:alla:%9.1lf",
               "COMMENT:         ", "GPRINT:allt:%9.0lf\\n"]
         return lines
+    if name == "usage":
+        q = _usage_rrd().replace(":", "\\:")
+        step = 3600 if period == "day" else 86400
+        per = "hour" if step == 3600 else "day"
+        return ["--vertical-label", f"GB per {per}", "--lower-limit", "0", "--step", str(step),
+                "--units-exponent", "0"], [
+            f"DEF:rx={q}:rx:AVERAGE:step={step}", f"DEF:tx={q}:tx:AVERAGE:step={step}",
+            f"CDEF:rxb=rx,{step},*,1000000000,/", f"CDEF:txb=tx,{step},*,1000000000,/",
+            "CDEF:rxs=rx,1000000000,/", "CDEF:txs=tx,1000000000,/", "CDEF:alls=rxs,txs,ADDNAN",
+            "VDEF:rxt=rxs,TOTAL", "VDEF:txt=txs,TOTAL", "VDEF:allt=alls,TOTAL",
+            "VDEF:rxa=rxb,AVERAGE", "VDEF:txa=txb,AVERAGE",
+            "VDEF:rxm=rxb,MAXIMUM", "VDEF:txm=txb,MAXIMUM",
+            f"COMMENT:               Total     Per {per}   Largest {per}\\n",
+            f"AREA:rxb{BLUE}C0:Download",
+            "GPRINT:rxt:%8.1lf GB", "GPRINT:rxa:%8.2lf GB", "GPRINT:rxm:%8.2lf GB\\n",
+            f"AREA:txb{ORANGE}C0:Upload  :STACK",
+            "GPRINT:txt:%8.1lf GB", "GPRINT:txa:%8.2lf GB", "GPRINT:txm:%8.2lf GB\\n",
+            "COMMENT:\\s",
+            "GPRINT:allt:Total for the period\\: %.1lf GB\\r",
+        ]
     if name == "aps":
         q = _ap_rrd().replace(":", "\\:")
         try:
@@ -1217,7 +1390,7 @@ def graph_defs(name):
 def draw(name, label, period, period_label, seconds):
     out = os.path.join(WEB_DIR, f"{name}-{period}.png")
     tmp = out + ".tmp"
-    opts, defs = graph_defs(name)
+    opts, defs = graph_defs(name, period)
     rrdtool("graph", tmp, "--imgformat", "PNG",
             "--start", f"end-{seconds}", "--end", "now",
             "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
@@ -1365,7 +1538,7 @@ def ikea_html():
 
 def write_pages(status):
     t = html.escape(TITLE)
-    status_box = status_html() + ikea_html()
+    status_box = status_html() + usage_html() + ikea_html()
     for period, plabel, _, _ in PERIODS:
         nav = "".join(
             f'<a href="{"index" if p == "day" else p}.html"{" class=on" if p == period else ""}>{pl}</a>'
@@ -1411,7 +1584,7 @@ CONFIG_FILE = os.environ.get("UNIFI_RRD_CONF", "/etc/unifi-rrd/unifi-rrd.conf")
 CONFIG_KEYS = {
     "CONSOLE": str, "API_KEY_FILE": str, "FINGERPRINT": str,
     "RRD_FILE": str, "POE_RRD_FILE": str, "FLOWS_RRD_FILE": str,
-    "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
+    "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "USAGE_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
@@ -1463,6 +1636,10 @@ def print_summary(v):
           + f", latency {v['latency']} ms")
     print("  top apps, last 5 min: " + (", ".join(
         f"{k} {n} MB" for k, n in sorted(apps.items(), key=lambda x: -x[1])[:3]) if apps else na))
+    u = v.get("data_usage")
+    print("  data usage (from UniFi's reports): " + (
+        f"today {fmt_bytes(sum(u['today']))}, {u['month']} {fmt_bytes(sum(u['this_month']))}, "
+        f"{u['last_month_name']} {fmt_bytes(sum(u['last_month']))}" if u else na))
     if "ikea" in v:
         k = v["ikea"]
         print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
@@ -1517,6 +1694,11 @@ def main():
                                           if b else None)
             except Fail as e:
                 v["apps_last_5min_mb"] = None
+                print("warning: " + str(e), file=sys.stderr)
+            try:
+                v["data_usage"] = usage_summary(key)
+            except Fail as e:
+                v["data_usage"] = None
                 print("warning: " + str(e), file=sys.stderr)
             if DIRIGERA_HUB.strip():
                 try:
@@ -1575,6 +1757,11 @@ def main():
                 status = f"Last poll failed at {stamp}: {e}"
             try:
                 update_flows_rrd(collect_flows(read_key()))
+            except Fail as e:
+                problems.append(str(e))
+            try:
+                update_usage(read_key())
+                save_usage_summary(usage_summary(read_key()))
             except Fail as e:
                 problems.append(str(e))
             try:
