@@ -1633,6 +1633,9 @@ nav { display: flex; gap: 4px; }
 nav a { color: #D1D5DB; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
 nav a:hover { background: #374151; color: #fff; }
 nav a.on { background: #2563EB; color: #fff; }
+nav.site { padding-right: 16px; margin-right: 4px; border-right: 1px solid #374151; }
+nav.site a.on { background: #F9FAFB; color: #111827; }
+@media (max-width: 600px) { nav.site { border-right: 0; padding-right: 0; } }
 main { max-width: 920px; margin: 0 auto; padding: 16px; }
 section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
           box-shadow: 0 1px 2px rgba(0,0,0,.06); }
@@ -1726,58 +1729,87 @@ def ikea_html():
         else:
             state = ""
         bat = d.get("battery")
-        bat = "" if bat is None else (f'<span class="bad">{bat:g}%</span>' if bat <= 15 else f"{bat:g}%")
+        bat = "" if bat is None else (
+            f'<span class="nw bad">battery {bat:g}%</span>' if bat <= 15 else f'<span class="nw">battery {bat:g}%</span>')
         cells = (html.escape(d.get("name", "")), html.escape(d.get("room", "")),
                  html.escape(d.get("kind", "")), state,
-                 " ".join(f'<span class="nw">{html.escape(r)}</span>' for r in d.get("readings") or []),
-                 bat)
+                 " ".join([f'<span class="nw">{html.escape(r)}</span>' for r in d.get("readings") or []]
+                          + ([bat] if bat else [])))
         rows.append("<tr>" + "".join(f'<td class="c{i}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
     when = datetime.datetime.fromtimestamp(st.get("time", 0)).strftime("%H:%M")
     return ('<section><h2>IKEA devices <small>at ' + when + '</small></h2><div class="tw"><table>'
             '<tr><th class="c0">Device</th><th class="c1">Room</th><th class="c2">Type</th>'
-            '<th class="c3">State</th><th class="c4">Reading</th><th class="c5">Battery</th></tr>' + "".join(rows) + "</table></div></section>")
+            '<th class="c3">State</th><th class="c4">Reading</th></tr>' + "".join(rows) + "</table></div></section>")
+
+
+def _page_name(section, period):
+    """index.html, month.html, ... for the network pages;
+    ikea.html, ikea-month.html, ... for the IKEA pages."""
+    if section == "network":
+        return ("index" if period == "day" else period) + ".html"
+    return "ikea.html" if period == "day" else f"ikea-{period}.html"
 
 
 def write_pages(status):
     t = html.escape(TITLE)
-    status_box = status_html() + usage_html() + ikea_html()
-    for period, plabel, _, _ in PERIODS:
-        nav = "".join(
-            f'<a href="{"index" if p == "day" else p}.html"{" class=on" if p == period else ""}>{pl}</a>'
-            for p, pl, _, _ in PERIODS)
-        sections = []
-        for name, label in active_graphs():
-            png = f"{name}-{period}.png"
+    graphs = active_graphs()
+    has_ikea = bool(DIRIGERA_HUB.strip()) and os.path.exists(os.path.join(_ikea_dir(), "ikea-status.json"))
+    sections = [("network", "Network", status_html() + usage_html(),
+                 [g for g in graphs if not g[0].startswith("ikea-")])]
+    if has_ikea:
+        sections.append(("ikea", "IKEA", ikea_html(), [g for g in graphs if g[0].startswith("ikea-")]))
+    else:   # IKEA turned off: remove its old pages
+        for period, _, _, _ in PERIODS:
             try:
-                ver = int(os.path.getmtime(os.path.join(WEB_DIR, png)))
-            except OSError:
-                ver = 0
-            sections.append(
-                f'<section><h2>{label}</h2>'
-                f'<img src="{png}?v={ver}" alt="{label}, last {plabel.lower()}"></section>')
-        page = f"""<!DOCTYPE html>
+                os.remove(os.path.join(WEB_DIR, _page_name("ikea", period)))
+            except FileNotFoundError:
+                pass
+
+    for sec, sec_label, top, sec_graphs in sections:
+        site_nav = ("".join(
+            f'<a href="{_page_name(s_, "day")}"{" class=on" if s_ == sec else ""}>{l_}</a>'
+            for s_, l_, _, _ in sections) if len(sections) > 1 else "")
+        for period, plabel, _, _ in PERIODS:
+            nav = "".join(
+                f'<a href="{_page_name(sec, p)}"{" class=on" if p == period else ""}>{pl}</a>'
+                for p, pl, _, _ in PERIODS)
+            parts = []
+            for name, label in sec_graphs:
+                png = f"{name}-{period}.png"
+                try:
+                    ver = int(os.path.getmtime(os.path.join(WEB_DIR, png)))
+                except OSError:
+                    ver = 0
+                parts.append(
+                    f'<section><h2>{label}</h2>'
+                    f'<img src="{png}?v={ver}" alt="{label}, last {plabel.lower()}"></section>')
+            if not parts and sec == "ikea":
+                parts.append("<section><p class=note>Graphs appear after a few runs, "
+                             "for the devices that report values (power, sensors).</p></section>")
+            title = f"{t} {sec_label}: {plabel}" if sec != "network" else f"{t}: {plabel}"
+            page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="{STEP}">
-<title>{t}: {plabel}</title>
+<title>{title}</title>
 <style>{CSS}</style>
 </head>
 <body>
-<header><h1>{t}</h1><nav>{nav}</nav></header>
+<header><h1>{t}</h1>{f'<nav class="site">{site_nav}</nav>' if site_nav else ""}<nav>{nav}</nav></header>
 <main>
-{status_box}
-{chr(10).join(sections)}
+{top}
+{chr(10).join(parts)}
 </main>
 <footer>{html.escape(status)}</footer>
 </body>
 </html>
 """
-        out = os.path.join(WEB_DIR, ("index" if period == "day" else period) + ".html")
-        with open(out + ".tmp", "w") as fh:
-            fh.write(page)
-        os.replace(out + ".tmp", out)
+            out = os.path.join(WEB_DIR, _page_name(sec, period))
+            with open(out + ".tmp", "w") as fh:
+                fh.write(page)
+            os.replace(out + ".tmp", out)
 
 
 # ------------------------------------------------------------------ main --

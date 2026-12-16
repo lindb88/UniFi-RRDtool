@@ -75,11 +75,16 @@ This saves a token in `/etc/unifi-rrd/dirigera.token` and adds
 settings. The hub has a self-signed certificate, so its fingerprint is
 pinned like the router's.
 
+The IKEA devices get their own pages, `ikea.html` (day), `ikea-month.html`,
+`ikea-quarter.html` and `ikea-year.html`, reached with the **Network | IKEA**
+buttons at the top. The network pages stay network-only.
+
 What you get, for the devices you have:
 
-- **IKEA devices table** at the top of each page: every device with its
-  room, type, state (on, off or offline), reading (power, brightness,
-  temperature, humidity, air quality) and battery (red at 15% or less)
+- **IKEA devices table** at the top of the IKEA pages: every device with
+  its room, type, state (on, off or offline) and reading (power,
+  brightness, temperature, humidity, air quality, battery; a battery at 15%
+  or less is red)
 - **IKEA lights and plugs on**: how many are switched on over time
 - **IKEA power**: watts per energy-measuring plug (such as INSPELNING),
   stacked, with a total line and the kWh used over the period
