@@ -2219,6 +2219,7 @@ nav a:hover { background: #374151; color: #fff; }
 nav a.on { background: #2563EB; color: #fff; }
 nav.site { padding-right: 16px; margin-right: 4px; border-right: 1px solid #374151; }
 nav.site a.on { background: #F9FAFB; color: #111827; }
+nav.site:last-child { border-right: 0; }
 @media (max-width: 600px) { nav.site { border-right: 0; padding-right: 0; } }
 main { max-width: 920px; margin: 0 auto; padding: 16px; }
 section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
