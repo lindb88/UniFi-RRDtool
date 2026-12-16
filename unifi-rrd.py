@@ -947,6 +947,13 @@ def collect_server():
     sv = {"host": socket.gethostname(), "uptime": _uptime(), "cpu": None,
           "mem": _mem(), "disks": _disks(), "net": _net(), "temps": _temps()}
     st = _load(_server_file("server.state"), {})
+    # The longest uptime seen so far, and when that run of uptime started.
+    now = time.time()
+    if sv["uptime"] is not None:
+        rec = st.get("record") or {}
+        if sv["uptime"] >= rec.get("seconds", 0):
+            st["record"] = {"seconds": sv["uptime"], "boot": now - sv["uptime"], "until": now}
+    sv["record"] = st.get("record")
     ticks = _cpu_ticks()
     if ticks and st.get("cpu"):
         db, dt = ticks[0] - st["cpu"][0], ticks[1] - st["cpu"][1]
@@ -954,7 +961,7 @@ def collect_server():
             sv["cpu"] = 100.0 * db / dt
     if ticks:
         st["cpu"] = list(ticks)
-        _save(_server_file("server.state"), st)
+    _save(_server_file("server.state"), st)
     return sv
 
 
@@ -962,6 +969,8 @@ def update_server_rrds(sv):
     names = {}
     if sv["cpu"] is not None:
         update_dynamic_rrd(_server_file("server-cpu.rrd"), {"cpu": sv["cpu"]}, "0:100")
+    if sv["uptime"] is not None:
+        update_dynamic_rrd(_server_file("server-uptime.rrd"), {"uptime": sv["uptime"]})
     used, total = sv["mem"]
     if total:
         update_dynamic_rrd(_server_file("server-mem.rrd"), {"used": used, "total": total})
@@ -992,7 +1001,9 @@ def server_html():
     used, total = sv.get("mem") or (None, None)
     root = (sv.get("disks") or {}).get("/") or next(iter((sv.get("disks") or {}).values()), None)
     temps = sv.get("temps") or {}
-    tiles = [("Uptime", fmt_uptime(sv.get("uptime")) or "?", sv.get("host", "")),
+    rec = sv.get("record") or {}
+    tiles = [("Uptime", fmt_uptime(sv.get("uptime")) or "?",
+              f"longest {fmt_uptime(rec['seconds'])}" if rec.get("seconds") else sv.get("host", "")),
              ("CPU", f"{sv['cpu']:.0f}%" if sv.get("cpu") is not None else "?", "in use"),
              ("Memory", f"{used / total * 100:.0f}%" if used and total else "?",
               f"{used / 1e9:.1f} of {total / 1e9:.1f} GB" if used and total else ""),
@@ -1007,7 +1018,7 @@ def server_html():
         f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>")
 
 
-SERVER_GRAPHS = [("server-cpu", "CPU"), ("server-mem", "Memory"), ("server-disk", "Disk space"),
+SERVER_GRAPHS = [("server-uptime", "Uptime"), ("server-cpu", "CPU"), ("server-mem", "Memory"), ("server-disk", "Disk space"),
                  ("server-net", "Network traffic"), ("server-temp", "Temperature")]
 
 
@@ -1015,6 +1026,22 @@ def server_graph_defs(name):
     path = _server_file(name + ".rrd")
     q = path.replace(":", "\\:")
     names = _load(_server_file("server-names.json"), {})
+    if name == "server-uptime":
+        rec = (_load(_server_file("server-status.json"), {}) or {}).get("record") or {}
+        d = [f"DEF:u={q}:uptime:AVERAGE", f"DEF:um={q}:uptime:MAX",
+             "CDEF:days=u,86400,/", "CDEF:daysm=um,86400,/",
+             "VDEF:dl=days,LAST", "VDEF:dp=daysm,MAXIMUM",
+             f"AREA:days{BLUE}80:Uptime\\n",
+             "GPRINT:dl:Now\\:                          %8.1lf days\\n",
+             "GPRINT:dp:Longest in this period\\:       %8.1lf days\\n"]
+        if rec.get("seconds"):
+            ongoing = time.time() - rec.get("until", 0) < 2 * STEP
+            boot = datetime.datetime.fromtimestamp(rec["boot"]).strftime("%Y-%m-%d")
+            end = "still running" if ongoing else "until " + datetime.datetime.fromtimestamp(
+                rec["until"]).strftime("%Y-%m-%d")
+            d.append(f"COMMENT:Longest ever recorded\\:        {rec['seconds'] / 86400:8.1f} days "
+                     f"(from {boot}, {end})\\n")
+        return ["--vertical-label", "days", "--lower-limit", "0", "--units-exponent", "0"], d
     if name == "server-cpu":
         return ["--vertical-label", "percent", "--lower-limit", "0", "--upper-limit", "100", "--rigid"], [
             f"DEF:c={q}:cpu:AVERAGE", f"DEF:cm={q}:cpu:MAX",
@@ -2240,7 +2267,9 @@ def print_summary(v):
     if SERVER_PAGE:
         sv = collect_server()
         used, total = sv["mem"]
-        print(f"  server {sv['host']}: up {fmt_uptime(sv['uptime'])}, "
+        rec = sv.get("record") or {}
+        print(f"  server {sv['host']}: up {fmt_uptime(sv['uptime'])} "
+              f"(longest recorded {fmt_uptime(rec.get('seconds'))}), "
               f"memory {used / 1e9 if used else 0:.1f}/{(total or 0) / 1e9:.1f} GB, "
               f"disks {', '.join(sv['disks']) or 'none'}, "
               f"network {', '.join(sv['net']) or 'none'}, "

@@ -62,6 +62,9 @@ A **Server** page (named after the machine, e.g. "ghost") shows the machine
 the dashboard runs on: a status box with uptime, CPU, memory, disk and the
 hottest temperature, and graphs for
 
+- **Uptime** in days, dropping to zero at each reboot, with the uptime now,
+  the longest in the period shown and the longest ever recorded (with its
+  dates). The record starts with the uptime the server has when you install.
 - **CPU** use in %
 - **Memory** used vs total
 - **Disk space** used in % per disk
