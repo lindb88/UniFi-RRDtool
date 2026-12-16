@@ -2204,6 +2204,20 @@ td.c4 { white-space: normal; }
 .nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
 @media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
 .note { color: #6B7280; font-size: 12px; margin: 8px 4px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.card { display: block; background: #fff; border-radius: 10px; padding: 14px 16px 10px;
+        box-shadow: 0 1px 2px rgba(0,0,0,.06); color: inherit; text-decoration: none; }
+.card:hover { box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.card h2 { font-size: 17px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+.card h2 span { margin-left: auto; color: #9CA3AF; font-size: 22px; font-weight: 400; }
+.card table { font-size: 14px; }
+.card th { color: #6B7280; font-weight: 500; font-size: 13px; padding: 5px 12px 5px 0;
+           white-space: nowrap; vertical-align: top; }
+.card td { padding: 5px 0; white-space: normal; border-bottom: 1px solid #F3F4F6; }
+.card th { border-bottom: 1px solid #F3F4F6; }
+.card small { color: #6B7280; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.dot.ok { background: #16A34A; } .dot.bad { background: #DC2626; }
 h2.machine { font-size: 20px; margin: 28px 4px 12px; scroll-margin-top: 12px; }
 .jump { margin: 0 4px 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .jump a { background: #fff; color: #111827; text-decoration: none; padding: 4px 10px;
@@ -2295,12 +2309,156 @@ def ikea_html():
             '<th class="c3">State</th><th class="c4">Reading</th></tr>' + "".join(rows) + "</table></div></section>")
 
 
-def _page_name(section, period):
-    """index.html, month.html, ... for the network pages;
-    ikea.html, ikea-month.html, ... for the IKEA pages."""
-    if section == "network":
-        return ("index" if period == "day" else period) + ".html"
+def _page_name(section, period="day"):
+    """index.html for the overview; network.html, network-month.html, ...,
+    server.html, ..., ikea.html, ... for the sections."""
+    if section == "overview":
+        return "index.html"
     return f"{section}.html" if period == "day" else f"{section}-{period}.html"
+
+
+# ---- overview page
+
+def save_network_now(v, flows):
+    """The latest network figures for the overview page, with the WAN speed
+    worked out from the change in the WAN counters since the last run."""
+    path = os.path.join(os.path.dirname(RRD_FILE), "network-now.json")
+    old = _load(path, {})
+    now = time.time()
+    speed = [None, None]
+    if v.get("rx") is not None and old.get("rx") is not None and 0 < now - old.get("t", 0) <= 3 * STEP:
+        dt = now - old["t"]
+        if v["rx"] >= old["rx"] and v["tx"] >= old["tx"]:
+            speed = [(v["rx"] - old["rx"]) * 8 / dt, (v["tx"] - old["tx"]) * 8 / dt]
+    keep = ("rx", "tx", "cpu", "mem_used", "mem_total", "wired", "wireless", "vpn", "uptime",
+            "gateways", "poe", "poe_budget", "latency", "loss", "internet_up")
+    data = {k: v.get(k) for k in keep}
+    data.update(t=now, speed=speed, flows=flows,
+                aps=sorted(v.get("ap_names", {}).values()))
+    _save(path, data)
+
+
+def _fmt_bits(b):
+    if b is None:
+        return "?"
+    for unit, div in (("Gbit/s", 1e9), ("Mbit/s", 1e6), ("kbit/s", 1e3)):
+        if b >= div:
+            return f"{b / div:.1f} {unit}"
+    return f"{b:.0f} bit/s"
+
+
+def _card(title, href, rows, badge=""):
+    """rows: [(label, value)], both already HTML (callers escape names)."""
+    body = "".join(f"<tr><th>{k}</th><td>{val}</td></tr>" for k, val in rows if val)
+    return (f'<a class="card" href="{href}"><h2>{html.escape(title)}{badge}<span>&rsaquo;</span></h2>'
+            f"<table>{body}</table></a>")
+
+
+def overview_html(sections):
+    e = html.escape
+    cards = []
+    have = {s_[0] for s_ in sections}
+    base = os.path.dirname(RRD_FILE)
+
+    # Network
+    n = _load(os.path.join(base, "network-now.json"), {})
+    st = _load(os.path.join(base, "status.json"), {})
+    u = usage_totals()
+    rows = []
+    up = n.get("internet_up")
+    badge = ('<i class="dot ok"></i>' if up == 100 else '<i class="dot bad"></i>' if up == 0 else "")
+    inet = {100: "Up", 0: '<b class="bad">Down</b>'}.get(up, "?")
+    if n.get("latency") is not None:
+        inet += f" · {n['latency']:.0f} ms"
+    if n.get("loss"):
+        inet += f' · <span class="bad">{n["loss"]:g}% loss</span>'
+    rows.append(("Internet", inet))
+    sp = n.get("speed") or [None, None]
+    if sp[0] is not None:
+        rows.append(("Speed now", f"&darr; {_fmt_bits(sp[0])} &nbsp; &uarr; {_fmt_bits(sp[1])}"))
+    if u:
+        rows.append(("Data used", f"{fmt_bytes(sum(u['today'][:2]))} today · "
+                                  f"{'~' if u['this_month'][2] else ''}{fmt_bytes(sum(u['this_month'][:2]))} "
+                                  f"in {e(u['month'])}"))
+    if n:
+        c = (n.get("wired") or 0) + (n.get("wireless") or 0) + (n.get("vpn") or 0)
+        rows.append(("Clients", f"{c} <small>({n.get('wired') or 0} wired, {n.get('wireless') or 0} "
+                                f"wireless, {n.get('vpn') or 0} VPN)</small>"))
+        g = []
+        if n.get("cpu") is not None:
+            g.append(f"CPU {n['cpu']:.0f}%")
+        if n.get("mem_used") and n.get("mem_total"):
+            g.append(f"memory {n['mem_used'] / n['mem_total'] * 100:.0f}%")
+        if n.get("uptime"):
+            g.append(f"up {fmt_uptime(n['uptime'])}")
+        rows.append(("Gateway", " · ".join(g)))
+    if st.get("ports_total"):
+        rows.append(("Devices", f"{sum((st.get('devices') or {}).values())} · ports "
+                                f"{st['ports_used']} of {st['ports_total']} in use"))
+    if n.get("poe") is not None:
+        rows.append(("PoE", f"{n['poe']:.1f} W" + (f" of {n['poe_budget']:.0f} W" if n.get("poe_budget") else "")))
+    f = n.get("flows")
+    if f:
+        rows.append(("Blocked", f"{f.get('total', 0)} flows in 5 min"
+                                + (f' · <span class="bad">{f["high"]} high risk</span>' if f.get("high") else "")))
+    cards.append(_card("Network", _page_name("network"), rows, badge))
+
+    # Servers
+    if "server" in have:
+        rows = []
+        sv = _load(_server_file("server-status.json"), {})
+        if sv:
+            used, total = sv.get("mem") or (None, None)
+            root = (sv.get("disks") or {}).get("/") or next(iter((sv.get("disks") or {}).values()), None)
+            hot = max((sv.get("temps") or {}).values(), default=None)
+            bits = [f"up {fmt_uptime(sv.get('uptime'))}",
+                    f"CPU {sv['cpu']:.0f}%" if sv.get("cpu") is not None else "",
+                    f"mem {used / total * 100:.0f}%" if used and total else "",
+                    f"disk {root[0] / root[1] * 100:.0f}%" if root and root[1] else "",
+                    f"{hot:.0f}°C" if hot is not None else ""]
+            rows.append(('<i class="dot ok"></i>' + e(sv.get("host") or "This server"),
+                         " · ".join(b for b in bits if b)))
+        saved = _load(_server_file("machines.json"), {})
+        for mid in saved.get("order") or []:
+            m = (saved.get("machines") or {}).get(mid) or {}
+            if not m.get("online"):
+                rows.append(('<i class="dot bad"></i>' + e(m.get("title") or mid),
+                             '<span class="bad">Offline</span>'))
+                continue
+            used, total = m.get("mem") or (None, None)
+            root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
+            bits = [f"up {fmt_uptime(m.get('uptime'))}" if m.get("uptime") else "",
+                    f"CPU {m['cpu']:.0f}%" if m.get("cpu") is not None else "",
+                    f"mem {used / total * 100:.0f}%" if used and total else "",
+                    f"disk {root[0] / root[1] * 100:.0f}%" if root and root[0] is not None and root[1] else ""]
+            rows.append(('<i class="dot ok"></i>' + e(m.get("title") or mid), " · ".join(b for b in bits if b)))
+        cards.append(_card("Servers", _page_name("server"), rows))
+
+    # IKEA
+    if "ikea" in have:
+        ik = _load(os.path.join(_ikea_dir(), "ikea-status.json"), {})
+        devs = ik.get("devices") or []
+        lights = [d for d in devs if d.get("kind") == "light"]
+        plugs = [d for d in devs if d.get("kind") == "plug"]
+        rows = []
+        if lights:
+            rows.append(("Lights on", f"{sum(1 for d in lights if d.get('on') and d.get('reachable'))} of {len(lights)}"))
+        if plugs:
+            rows.append(("Plugs on", f"{sum(1 for d in plugs if d.get('on') and d.get('reachable'))} of {len(plugs)}"))
+        watts = [r for d in devs for r in d.get("readings") or [] if r.endswith(" W")]
+        if watts:
+            rows.append(("Power now", f"{sum(float(r[:-2]) for r in watts):.1f} W"))
+        for d in devs:
+            if d.get("kind") == "sensor" and d.get("readings"):
+                rows.append((e(d.get("name", "Sensor")), e(" · ".join(d["readings"]))))
+        low = [d.get("name", "?") for d in devs if d.get("battery") is not None and d["battery"] <= 15]
+        if low:
+            rows.append(("Low battery", '<span class="bad">' + e(", ".join(low)) + "</span>"))
+        off = [d.get("name", "?") for d in devs if not d.get("reachable")]
+        if off:
+            rows.append(("Offline", '<span class="bad">' + e(", ".join(off)) + "</span>"))
+        cards.append(_card("IKEA", _page_name("ikea"), rows))
+    return '<div class="cards">' + "".join(cards) + "</div>"
 
 
 def write_pages(status):
@@ -2333,10 +2491,44 @@ def write_pages(status):
             except FileNotFoundError:
                 pass
 
+    def site_nav_for(current):
+        return "".join(
+            f'<a href="{_page_name(s_)}"{" class=on" if s_ == current else ""}>{l_}</a>'
+            for s_, l_ in [("overview", "Overview")] + [(x[0], x[1]) for x in sections])
+
+    def write(name, text):
+        out = os.path.join(WEB_DIR, name)
+        with open(out + ".tmp", "w") as fh:
+            fh.write(text)
+        os.replace(out + ".tmp", out)
+
+    # The overview: one card per section with the latest figures.
+    write("index.html", f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="{STEP}">
+<title>{t}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<header><h1>{t}</h1><nav class="site">{site_nav_for("overview")}</nav></header>
+<main>
+{overview_html(sections)}
+</main>
+<footer>{html.escape(status.split(" · ")[0])}</footer>
+</body>
+</html>
+""")
+    # Old addresses of the network pages (before the overview) lead to the new ones.
+    for period, _, _, _ in PERIODS[1:]:
+        write(f"{period}.html", f'<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" '
+                                f'content="0; url={_page_name("network", period)}"><title>Moved</title>'
+                                f'<a href="{_page_name("network", period)}">Moved here</a>')
+
     for sec, sec_label, top, sec_graphs in sections:
-        site_nav = ("".join(
-            f'<a href="{_page_name(s_, "day")}"{" class=on" if s_ == sec else ""}>{l_}</a>'
-            for s_, l_, _, _ in sections) if len(sections) > 1 else "")
+        site_nav = site_nav_for(sec)
         for period, plabel, _, _ in PERIODS:
             nav = "".join(
                 f'<a href="{_page_name(sec, p)}"{" class=on" if p == period else ""}>{pl}</a>'
@@ -2568,6 +2760,7 @@ def main():
         status = f"Updated {stamp}" if not a.graphs else f"Graphs redrawn {stamp}"
         if not a.graphs:
             v = None
+            flows = None
             try:
                 v = collect(read_key())
                 update_rrd(v)
@@ -2582,7 +2775,8 @@ def main():
                 problems.append(str(e))
                 status = f"Last poll failed at {stamp}: {e}"
             try:
-                update_flows_rrd(collect_flows(read_key()))
+                flows = collect_flows(read_key())
+                update_flows_rrd(flows)
             except Fail as e:
                 problems.append(str(e))
             try:
@@ -2594,6 +2788,8 @@ def main():
                 update_apps_rrd(collect_apps(read_key()))
             except Fail as e:
                 problems.append(str(e))
+            if v is not None:
+                save_network_now(v, flows)
             if SERVER_PAGE:
                 try:
                     update_server_rrds(collect_server())
