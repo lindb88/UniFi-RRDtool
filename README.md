@@ -263,14 +263,17 @@ pairing times out, check that your network's MTU is 1500.
   WAN usage history of their own (their `stat/report` usage reports are
   empty), so for the days before you installed, the script uses the only
   history they keep: Traffic Identification. That measures the clients'
-  traffic as the gateway recognised it, not the WAN port, so it is first
-  compared with what the script itself has counted over its first full day
-  (the same hours on both sides). If the two are within 80–125% of each other (with or without the "Network
-  protocols" category, which is often traffic inside your own network), up to a year of earlier days is filled
-  in, scaled by their ratio (`usage-history.rrd`); otherwise nothing is
-  filled in and the reason is shown. Filling in runs a little each run, so
-  it can take half an hour, and starts after a full day of counting. To
-  start data usage again, delete `usage.state`: the old files are kept as
+  traffic as the gateway recognised it, not the WAN port, and usually sees
+  only part of it (often about half: encrypted and unrecognised traffic is
+  missed). So it is first compared, day by day, with what the script itself
+  counted on the WAN over its first 3 full days. If the share it sees is
+  steady (the highest day at most 30% above the lowest, and between 25% and
+  150% overall, with or without the "Network protocols" category, which is
+  often traffic inside your own network), up to a year of earlier days is
+  filled in, scaled up by that share (`usage-history.rrd`) and marked `~`;
+  otherwise nothing is filled in and the reason is shown. Filling in runs a
+  little each run, so it can take half an hour, and starts after 3 full
+  days of counting. To start data usage again, delete `usage.state`: the old files are kept as
   `*.bak-DATE` copies, not deleted. If `usage.state` is damaged, the days
   counted so far are kept and counting goes on from the next run.
 - **Access points** are kept in `aps.rrd` as bytes per second per AP,

@@ -9,6 +9,7 @@ be told to fail). RealRrdtoolTests also runs against the real rrdtool when it
 is installed (as on the server), drawing every graph.
 """
 import contextlib
+import datetime
 import importlib.machinery
 import importlib.util
 import io
@@ -708,6 +709,78 @@ class UsageTests(Base):
         self.assertEqual(len(backups), 1)
         with open(os.path.join(self.data, backups[0])) as fh:
             self.assertEqual(fh.read(), "old data")
+
+
+class HistoryEstimateTests(Base):
+    """Earlier days estimated from Traffic Identification, only when the share
+    of the WAN traffic it sees is steady over the first full counted days."""
+
+    def setUp(self):
+        super().setUp()
+        self.api = self.use(standard_api())
+        self.share = {}                # day -> share of WAN traffic TI sees (default 0.5)
+        self.api.add("/proxy/network/v2/api/site/default/traffic", self.ti_answer)
+        today = datetime.date.today()
+        self.day = lambda n: (today - datetime.timedelta(days=n)).isoformat()
+
+    def ti_answer(self, path, post):
+        q = dict(p.split("=") for p in path.split("?", 1)[1].split("&"))
+        d = datetime.date.fromtimestamp(int(q["start"]) / 1000).isoformat()
+        share = self.share.get(d, 0.5)
+        # 1 GB down and 0.2 GB up on the WAN each day; TI sees `share` of it.
+        return {"total_usage_by_app": [
+            {"category": 4, "bytes_received": 1e9 * share, "bytes_transmitted": 0.2e9 * share},
+            {"category": 20, "bytes_received": 0, "bytes_transmitted": 0}]}
+
+    def state(self, full_days):
+        first = self.m._day_start(self.day(full_days + 1)) + 12 * 3600   # counting began at noon
+        days = {self.day(n): [1e9, 0.2e9, "counted"] for n in range(1, full_days + 1)}
+        days[self.day(full_days + 1)] = [0.5e9, 0.1e9, "counted"]
+        st = {"v": self.m.USAGE_VERSION, "first": first, "fill": {}}
+        return st, days
+
+    def fill(self, st, days):
+        self.m.FILL_DAYS = 10
+        for _ in range(5):
+            self.m.fill_history("key", {}, st, days)
+        return st["fill"]
+
+    def test_waits_for_three_full_days(self):
+        st, days = self.state(2)
+        f = self.fill(st, days)
+        self.assertNotIn("status", f)
+        self.assertIn("2 so far", f["note"])
+
+    def test_steady_share_fills_earlier_days_scaled_up(self):
+        st, days = self.state(3)
+        f = self.fill(st, days)
+        self.assertEqual(f["status"], "done", f.get("note"))
+        self.assertAlmostEqual(f["factor"][0], 2.0)
+        old = days[self.day(8)]
+        self.assertEqual(old[2], "estimate")
+        self.assertAlmostEqual(old[0], 1e9)          # 0.5 GB seen x 2 = the real 1 GB
+        self.assertIn("50%, 50%, 50%", f["note"])
+        self.assertEqual(days[self.day(2)][2], "counted")   # counted days are left alone
+        self.assertTrue(os.path.exists(os.path.join(self.data, "usage-history.rrd")))
+
+    def test_share_that_jumps_is_not_used(self):
+        st, days = self.state(3)
+        self.share[self.day(2)] = 0.9
+        f = self.fill(st, days)
+        self.assertEqual(f["status"], "skipped")
+        self.assertIn("not steady", f["note"])
+        self.assertFalse(any(r[2] == "estimate" for r in days.values()))
+
+    def test_too_small_a_share_is_not_used(self):
+        st, days = self.state(3)
+        self.share.update({self.day(n): 0.1 for n in range(1, 12)})
+        self.assertEqual(self.fill(st, days)["status"], "skipped")
+
+    def test_old_skipped_result_is_compared_again(self):
+        st, days = self.state(3)
+        st["fill"] = {"method": "counted", "status": "skipped",
+                      "note": "Traffic Identification differs too much (53% and 50% of it)"}
+        self.assertEqual(self.fill(st, days)["status"], "done")
 
 
 # -------------------------------------------- APs, router, internet RRD --

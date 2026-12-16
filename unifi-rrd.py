@@ -640,17 +640,21 @@ def collect_apps(key, ends):
 # Earlier days: Cloud Gateways keep no WAN usage history (their stat/report
 # reports are empty). The only history they keep is Traffic Identification,
 # the per-app traffic UniFi shows, which can be asked for any day. It measures
-# the clients' traffic as the gateway recognised it, not the WAN port, so it
-# is first compared with the WAN counters since the gateway last started. If
-# the two are close, earlier days are filled in from it, scaled by their
-# ratio, into usage-history.rrd and marked as estimates. If not, nothing is
-# filled in. (The same method as the Dashboard project's back-fill.)
+# the clients' traffic as the gateway recognised it, not the WAN port, and
+# often sees only part of it (encrypted or unrecognised traffic is missed).
+# So it is first compared with what this script counted on the WAN, day by
+# day, over the first full days of counting. If the share it sees is steady
+# from day to day, earlier days are filled in from it, scaled by that share,
+# into usage-history.rrd and marked as estimates. If the share jumps around,
+# nothing is filled in.
 
 USAGE_VERSION = 2
 FILL_DAYS = 370            # how far back to look
 FILL_BUDGET = 20           # seconds of filling in per run at most
-FILL_MIN_UPTIME = 86400    # compare over at least a day of counting
-FILL_MIN_RATIO, FILL_MAX_RATIO = 0.80, 1.25
+FILL_COMPARE_DAYS = 3      # full counted days to compare over
+FILL_MIN_RATIO, FILL_MAX_RATIO = 0.25, 1.50   # share of the WAN traffic it must see
+FILL_MAX_SPREAD = 1.30     # the day with the highest share / the lowest
+FILL_MIN_DAY_BYTES = 100e6  # a day with less traffic says too little
 
 
 def _usage_rrd():
@@ -808,13 +812,30 @@ def update_usage(key, v):
         _save(_usage_path("usage.state"), st)
 
 
+def _next_day(d):
+    return (datetime.date.fromisoformat(d) + datetime.timedelta(days=1)).isoformat()
+
+
+def compare_days(st, days, now):
+    """The full days this script counted itself: after the day counting
+    started, before today, with enough traffic. [(day, [rx, tx]), ...] oldest first."""
+    first_day, today = _local_day(st["first"]), _local_day(now)
+    out = []
+    for d in sorted(days):
+        row = days[d]
+        if (first_day < d < today and isinstance(row, list) and len(row) == 3
+                and row[2] == "counted" and row[0] + row[1] >= FILL_MIN_DAY_BYTES):
+            out.append((d, [row[0], row[1]]))
+    return out
+
+
 def fill_history(key, v, st, days):
     fill = st.setdefault("fill", {})
-    if fill.get("method") != "counted":
-        # The first version compared over the gateway's uptime, which is wrong
-        # when its WAN counters restart without the gateway restarting.
+    if fill.get("method") != "steady":
+        # Earlier versions compared one period and wanted 80-125% agreement;
+        # a steady share is what matters, so compare again the new way.
         fill.clear()
-        fill["method"] = "counted"
+        fill["method"] = "steady"
         for d in [d for d, row in days.items() if isinstance(row, list) and row[2:3] == ["estimate"]]:
             del days[d]
         keep_aside(_usage_path("usage-history.rrd"), "the estimate is made again")
@@ -824,33 +845,44 @@ def fill_history(key, v, st, days):
     first_day = _local_day(st["first"])
     sites = _sites(key)
     if not fill.get("status"):
-        # Compare over the time this script has counted itself: the same
-        # hours on both sides, whatever the gateway's counters did before.
-        c = st.get("counted") or [0, 0, 0, now]
-        if c[2] < FILL_MIN_UPTIME:
-            fill["note"] = (f"waiting for a full day of counting to compare with "
-                            f"({c[2] / 3600:.0f} of 24 hours so far)")
+        cmp = compare_days(st, days, now)
+        if len(cmp) < FILL_COMPARE_DAYS:
+            fill["note"] = (f"waiting for {FILL_COMPARE_DAYS} full days of counting to compare with "
+                            f"({len(cmp)} so far)")
             return
-        wan = c[:2]
+        cmp = cmp[:FILL_COMPARE_DAYS]
         # Try all identified traffic, and the same without "Network protocols",
         # which can be traffic between your own networks that never reaches
-        # the internet. Use whichever matches the WAN count best, if either is close.
+        # the internet. Use whichever gives the steadiest share.
         tries = []
         for excl in ((), sorted(INTERNAL_CATEGORIES)):
-            ti = traffic_id_bytes(key, sites, c[3], now, excl)
-            if sum(ti) > 0 and sum(wan) > 0:
-                tries.append((abs(1 - sum(ti) / sum(wan)), sum(ti) / sum(wan), ti, excl))
+            per_day, wan, ti = [], [0, 0], [0, 0]
+            for d, w in cmp:
+                t = traffic_id_bytes(key, sites, _day_start(d), _day_start(_next_day(d)), excl)
+                if min(t) <= 0:
+                    per_day = None
+                    break
+                per_day.append(sum(t) / sum(w))
+                for i in (0, 1):
+                    wan[i] += w[i]
+                    ti[i] += t[i]
+            if per_day:
+                tries.append((max(per_day) / min(per_day), sum(ti) / sum(wan), per_day, wan, ti, excl))
         if not tries:
-            fill.update(status="skipped", note="Traffic Identification has no data (is it turned on?)")
+            fill.update(status="skipped", note="Traffic Identification has no data for the counted days "
+                                               "(is it turned on?)")
             return
-        _, ratio, ti, excl = min(tries)
-        if not FILL_MIN_RATIO <= ratio <= FILL_MAX_RATIO:
-            seen = " and ".join(f"{r:.0%}" for _, r, _, _ in tries)
+        spread, ratio, per_day, wan, ti, excl = min(tries, key=lambda x: x[0])
+        shares = ", ".join(f"{r:.0%}" for r in per_day)
+        if spread > FILL_MAX_SPREAD or not FILL_MIN_RATIO <= ratio <= FILL_MAX_RATIO:
             fill.update(status="skipped",
-                        note=f"Traffic Identification differs too much from the counted WAN "
-                             f"traffic ({seen} of it), so earlier days are not estimated")
+                        note=f"Traffic Identification saw {shares} of the WAN traffic on the "
+                             f"first {len(per_day)} counted days; that is not steady enough "
+                             f"to estimate earlier days from")
             return
-        fill.update(status="filling", factor=[wan[0] / ti[0] if ti[0] else 1, wan[1] / ti[1] if ti[1] else 1],
+        log.info("data usage: Traffic Identification saw %s of the WAN traffic; "
+                 "estimating earlier days from it", shares)
+        fill.update(status="filling", factor=[wan[0] / ti[0], wan[1] / ti[1]], shares=per_day,
                     ratio=ratio, exclude=list(excl), next=_local_day(now - FILL_DAYS * 86400), empty=0)
         hist = _usage_path("usage-history.rrd")
         if not os.path.exists(hist):
@@ -889,8 +921,10 @@ def fill_history(key, v, st, days):
                 day[1] += ti[1] * fill["factor"][1]
                 day[2] = "estimate"
         fill["status"] = "done"
-        fill["note"] = (f"days before {first_day} estimated from Traffic Identification"
-                        + (f", from {fill['oldest']}" if fill.get("oldest") else " (none found)"))
+        shares = ", ".join(f"{r:.0%}" for r in fill.get("shares", [fill.get("ratio", 1)]))
+        fill["note"] = (f"days before {first_day} (marked ~) estimated from Traffic Identification, "
+                        f"which saw {shares} of the WAN traffic on the days compared"
+                        + (f"; from {fill['oldest']}" if fill.get("oldest") else " (none found)"))
 
 
 def usage_totals():
