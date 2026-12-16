@@ -53,6 +53,14 @@ POE_BUDGET = 60
 INTERNET_DOWN_MBIT = 0
 INTERNET_UP_MBIT = 0
 
+# The Server page: this machine's CPU, memory, disks, uptime, network and
+# temperatures. SERVER_INTERFACES and SERVER_DISKS limit what is shown
+# (names or mount points, separated by spaces); empty = found automatically
+# (physical network interfaces, real disks).
+SERVER_PAGE = 1
+SERVER_INTERFACES = ""
+SERVER_DISKS = ""
+
 # Latency is measured by pinging this address from this server every run.
 # Empty = use UniFi's own figure (a long average, so it hardly moves).
 PING_TARGET = "1.1.1.1"
@@ -75,6 +83,7 @@ import argparse
 import base64
 import datetime
 import fcntl
+import glob
 import hashlib
 import html
 import http.client
@@ -738,6 +747,313 @@ def usage_html():
         + "</section>")
 
 
+# ---------------------------------------------------------------- server --
+# This machine (the one running the script): CPU, memory, disks, uptime,
+# network traffic and temperatures, read from /proc and /sys on Linux and
+# from sysctl, df and netstat on OpenBSD.
+
+IS_OPENBSD = sys.platform.startswith("openbsd")
+
+
+def _server_file(name):
+    return os.path.join(os.path.dirname(RRD_FILE), name)
+
+
+def _run(*cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20,
+                           env=dict(os.environ, LC_ALL="C"))
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _read(path):
+    try:
+        with open(path) as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _cpu_ticks():
+    """(busy, total) CPU time since boot, in ticks."""
+    if IS_OPENBSD:
+        vals = [int(x) for x in re.findall(r"\d+", _run("sysctl", "-n", "kern.cp_time"))]
+        if len(vals) < 5:
+            return None
+        return sum(vals) - vals[-1], sum(vals)   # idle is last
+    line = _read("/proc/stat").splitlines()[:1]
+    vals = [int(x) for x in line[0].split()[1:9]] if line else []
+    if len(vals) < 5:
+        return None
+    total = sum(vals)
+    return total - vals[3] - vals[4], total       # minus idle and iowait
+
+
+def _mem():
+    """(used, total) bytes."""
+    if IS_OPENBSD:
+        total = num(_run("sysctl", "-n", "hw.physmem").strip())
+        lines = _run("vmstat").splitlines()
+        if not total or len(lines) < 3:
+            return None, total
+        head, vals = lines[1].split(), lines[2].split()
+        if "fre" not in head or len(vals) != len(head):
+            return None, total
+        m = re.match(r"([\d.]+)([KMGT]?)", vals[head.index("fre")])
+        free = float(m.group(1)) * {"": 1024, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3,
+                                    "T": 1024 ** 4}[m.group(2)] if m else None
+        return (total - free if free is not None else None), total
+    info = {}
+    for line in _read("/proc/meminfo").splitlines():
+        k, _, rest = line.partition(":")
+        if rest.split():
+            info[k] = int(rest.split()[0]) * 1024
+    total, avail = info.get("MemTotal"), info.get("MemAvailable")
+    return (total - avail if total and avail is not None else None), total
+
+
+def _uptime():
+    if IS_OPENBSD:
+        out = _run("sysctl", "-n", "kern.boottime").strip()
+        if out.isdigit():
+            return time.time() - int(out)
+        try:
+            return time.time() - time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            return None
+    try:
+        return float(_read("/proc/uptime").split()[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def _disks():
+    """{mount point: [used bytes, size bytes]} for real disks."""
+    wanted = SERVER_DISKS.split()
+    out, seen = {}, set()
+    for line in _run("df", "-kP").splitlines()[1:]:
+        f = line.split()
+        if len(f) < 6:
+            continue
+        dev, size, used, mnt = f[0], f[1], f[2], " ".join(f[5:])
+        if wanted:
+            if mnt not in wanted:
+                continue
+        elif not dev.startswith("/dev/") or dev.startswith("/dev/loop") or dev in seen:
+            continue
+        seen.add(dev)
+        try:
+            out[mnt] = [int(used) * 1024, int(size) * 1024]
+        except ValueError:
+            pass
+    return out
+
+
+def _net():
+    """{interface: [bytes in, bytes out]} since boot."""
+    wanted = SERVER_INTERFACES.split()
+    out = {}
+    if IS_OPENBSD:
+        for line in _run("netstat", "-ibn").splitlines()[1:]:
+            f = line.split()
+            if len(f) < 5 or not f[2].startswith("<Link"):
+                continue
+            name = f[0].rstrip("*")
+            if wanted and name not in wanted:
+                continue
+            if not wanted and re.match(r"(lo|enc|pflog|pfsync|carp)\d", name):
+                continue
+            try:
+                out[name] = [int(f[-2]), int(f[-1])]
+            except ValueError:
+                pass
+        return out
+    for line in _read("/proc/net/dev").splitlines()[2:]:
+        name, _, rest = line.partition(":")
+        name, f = name.strip(), rest.split()
+        if len(f) < 9:
+            continue
+        if wanted:
+            if name not in wanted:
+                continue
+        elif not os.path.exists(f"/sys/class/net/{name}/device"):   # physical only
+            continue
+        out[name] = [int(f[0]), int(f[8])]
+    return out
+
+
+def _temps():
+    """{label: degrees C}."""
+    out = {}
+    if IS_OPENBSD:
+        for m in re.finditer(r"^hw\.sensors\.([^.]+)\.(temp\d+)=([\d.]+) degC(?: \(([^)]*)\))?",
+                             _run("sysctl", "hw.sensors"), re.M):
+            out[f"{m.group(1)} {m.group(4) or m.group(2)}"] = float(m.group(3))
+        return out
+    names = {}
+    for hw in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name = _read(f"{hw}/name").strip() or os.path.basename(hw)
+        names[name] = names.get(name, 0) + 1
+        tag = name if names[name] == 1 else f"{name} {names[name]}"
+        inputs = sorted(glob.glob(f"{hw}/temp*_input"))
+        if name == "coretemp":   # keep the package, not every core
+            pkg = [i for i in inputs if _read(i.replace("_input", "_label")).startswith("Package")]
+            inputs = pkg or inputs[:1]
+        else:
+            inputs = inputs[:1]
+        for i in inputs:
+            v = num(_read(i).strip())
+            label = _read(i.replace("_input", "_label")).strip()
+            if v is not None and -40 < v / 1000 < 150:
+                out[f"{tag} {label}".strip() if name == "coretemp" and len(inputs) > 1 else tag] = v / 1000
+    if not out:
+        for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+            v = num(_read(f"{z}/temp").strip())
+            if v is not None and -40 < v / 1000 < 150:
+                out[_read(f"{z}/type").strip() or os.path.basename(z)] = v / 1000
+    return out
+
+
+def _sds(prefix, key):
+    return prefix + hashlib.sha1(key.encode()).hexdigest()[:10]
+
+
+def collect_server():
+    sv = {"host": socket.gethostname(), "uptime": _uptime(), "cpu": None,
+          "mem": _mem(), "disks": _disks(), "net": _net(), "temps": _temps()}
+    st = _load(_server_file("server.state"), {})
+    ticks = _cpu_ticks()
+    if ticks and st.get("cpu"):
+        db, dt = ticks[0] - st["cpu"][0], ticks[1] - st["cpu"][1]
+        if dt > 0 and db >= 0:
+            sv["cpu"] = 100.0 * db / dt
+    if ticks:
+        st["cpu"] = list(ticks)
+        _save(_server_file("server.state"), st)
+    return sv
+
+
+def update_server_rrds(sv):
+    names = {}
+    if sv["cpu"] is not None:
+        update_dynamic_rrd(_server_file("server-cpu.rrd"), {"cpu": sv["cpu"]}, "0:100")
+    used, total = sv["mem"]
+    if total:
+        update_dynamic_rrd(_server_file("server-mem.rrd"), {"used": used, "total": total})
+    disks = {}
+    for mnt, (u, size) in sv["disks"].items():
+        ds = _sds("d", mnt)
+        disks[ds] = 100.0 * u / size if size else None
+        names[ds] = mnt
+    update_dynamic_rrd(_server_file("server-disk.rrd"), disks, "0:100")
+    net = {}
+    for ifc, (rx, tx) in sv["net"].items():
+        net[_sds("r", ifc)], net[_sds("t", ifc)] = rx, tx
+        names[_sds("r", ifc)] = names[_sds("t", ifc)] = ifc
+    update_dynamic_rrd(_server_file("server-net.rrd"), net, dstype="DERIVE")
+    temps = {}
+    for label, v in sv["temps"].items():
+        temps[_sds("c", label)] = v
+        names[_sds("c", label)] = label
+    update_dynamic_rrd(_server_file("server-temp.rrd"), temps, "U:U")
+    _merge_names(_server_file("server-names.json"), names)
+    _save(_server_file("server-status.json"), {k: sv[k] for k in sv} | {"time": int(time.time())})
+
+
+def server_html():
+    sv = _load(_server_file("server-status.json"), None)
+    if not sv:
+        return ""
+    used, total = sv.get("mem") or (None, None)
+    root = (sv.get("disks") or {}).get("/") or next(iter((sv.get("disks") or {}).values()), None)
+    temps = sv.get("temps") or {}
+    tiles = [("Uptime", fmt_uptime(sv.get("uptime")) or "?", sv.get("host", "")),
+             ("CPU", f"{sv['cpu']:.0f}%" if sv.get("cpu") is not None else "?", "in use"),
+             ("Memory", f"{used / total * 100:.0f}%" if used and total else "?",
+              f"{used / 1e9:.1f} of {total / 1e9:.1f} GB" if used and total else ""),
+             ("Disk", f"{root[0] / root[1] * 100:.0f}%" if root and root[1] else "?",
+              f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[1] else "")]
+    if temps:
+        hot = max(temps.items(), key=lambda kv: kv[1])
+        tiles.append(("Hottest", f"{hot[1]:.0f}°C", hot[0]))
+    cols = len(tiles)
+    return (f'<section class="status" style="grid-template-columns: repeat({cols}, 1fr)">' + "".join(
+        f'<div><b>{html.escape(str(val))}</b><span>{html.escape(name)}</span>'
+        f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>")
+
+
+SERVER_GRAPHS = [("server-cpu", "CPU"), ("server-mem", "Memory"), ("server-disk", "Disk space"),
+                 ("server-net", "Network traffic"), ("server-temp", "Temperature")]
+
+
+def server_graph_defs(name):
+    path = _server_file(name + ".rrd")
+    q = path.replace(":", "\\:")
+    names = _load(_server_file("server-names.json"), {})
+    if name == "server-cpu":
+        return ["--vertical-label", "percent", "--lower-limit", "0", "--upper-limit", "100", "--rigid"], [
+            f"DEF:c={q}:cpu:AVERAGE", f"DEF:cm={q}:cpu:MAX",
+            "VDEF:cl=c,LAST", "VDEF:ca=c,AVERAGE", "VDEF:cp=cm,MAXIMUM",
+            "COMMENT:          Current   Average      Peak\\n",
+            f"AREA:c{GREEN}80:CPU   ",
+            "GPRINT:cl:%7.1lf%%", "GPRINT:ca:%7.1lf%%", "GPRINT:cp:%7.1lf%%\\n"]
+    if name == "server-mem":
+        return ["--vertical-label", "bytes", "--base", "1024", "--lower-limit", "0"], [
+            f"DEF:u={q}:used:AVERAGE", f"DEF:um={q}:used:MAX", f"DEF:t={q}:total:AVERAGE",
+            "CDEF:pct=u,t,/,100,*",
+            "VDEF:ul=u,LAST", "VDEF:ua=u,AVERAGE", "VDEF:up=um,MAXIMUM", "VDEF:tl=t,LAST",
+            "VDEF:pl=pct,LAST",
+            "COMMENT:           Current      Average         Peak\\n",
+            f"AREA:u{PURPLE}80:Used  ",
+            "GPRINT:ul:%7.1lf %sB", "GPRINT:ua:%7.1lf %sB", "GPRINT:up:%7.1lf %sB",
+            "GPRINT:pl:   (%.1lf%% now)\\n",
+            f"LINE1.5:t{GREY}:Total ", "GPRINT:tl:%7.1lf %sB\\n"]
+    sources = _rrd_ds(path)
+    if name == "server-disk":
+        d = ["COMMENT:                          Used now   Average\\n"]
+        for i, ds in enumerate(sources):
+            label = names.get(ds, ds).replace(":", " ")[:24]
+            d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE",
+                  f"LINE2:{ds}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
+                  f"GPRINT:{ds}l:%7.1lf%%", f"GPRINT:{ds}a:%7.1lf%%\\n"]
+        return ["--vertical-label", "percent used", "--lower-limit", "0",
+                "--upper-limit", "100", "--rigid"], d
+    if name == "server-net":
+        d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
+        ifaces = []
+        for ds in sources:
+            if ds.startswith("r") and names.get(ds) not in ifaces:
+                ifaces.append(names.get(ds, ds))
+        for i, ifc in enumerate(ifaces):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            for kind, word, style in (("r", "in ", ""), ("t", "out", ":dashes")):
+                ds = _sds(kind, ifc)
+                if ds not in sources:
+                    continue
+                label = f"{ifc} {word}".replace(":", " ")[:24]
+                d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
+                      f"CDEF:{ds}b={ds},8,*", f"CDEF:{ds}xb={ds}x,8,*",
+                      f"CDEF:{ds}g={ds},1000000000,/",
+                      f"VDEF:{ds}l={ds}b,LAST", f"VDEF:{ds}a={ds}b,AVERAGE",
+                      f"VDEF:{ds}p={ds}xb,MAXIMUM", f"VDEF:{ds}t={ds}g,TOTAL",
+                      f"LINE1.5:{ds}b{col}:{label:<24}{style}",
+                      f"GPRINT:{ds}l:%7.2lf %sb/s", f"GPRINT:{ds}a:%7.2lf %sb/s",
+                      f"GPRINT:{ds}p:%7.2lf %sb/s", f"GPRINT:{ds}t:%8.2lf GB\\n"]
+        return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
+    if name == "server-temp":
+        d = ["COMMENT:                          Current   Average       Max\\n"]
+        for i, ds in enumerate(sources):
+            label = names.get(ds, ds).replace(":", " ")[:24]
+            d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"LINE2:{ds}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
+                  f"GPRINT:{ds}l:%6.1lf °C", f"GPRINT:{ds}a:%6.1lf °C", f"GPRINT:{ds}p:%6.1lf °C\\n"]
+        return ["--vertical-label", "°C", "--units-exponent", "0"], d
+    raise ValueError(name)
+
+
 # --------------------------------------------------------- IKEA DIRIGERA --
 # Read-only. After pairing, the script only ever sends GET requests to the
 # hub: it reads power, on/off, sensor values and battery, and never switches
@@ -999,6 +1315,8 @@ def active_graphs():
     graphs = [g for g in GRAPHS
               if (g[0] != "aps" or os.path.exists(_ap_rrd()))
               and (g[0] != "usage" or os.path.exists(_usage_rrd()))]
+    if SERVER_PAGE:
+        graphs += [g for g in SERVER_GRAPHS if os.path.exists(_server_file(g[0] + ".rrd"))]
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -1314,6 +1632,8 @@ def _usage_defs(q, step):
 
 
 def graph_defs(name, period="day"):
+    if name.startswith("server-"):
+        return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
         # The axis follows the traffic; the line's limit shows when traffic gets near it.
@@ -1747,7 +2067,7 @@ def _page_name(section, period):
     ikea.html, ikea-month.html, ... for the IKEA pages."""
     if section == "network":
         return ("index" if period == "day" else period) + ".html"
-    return "ikea.html" if period == "day" else f"ikea-{period}.html"
+    return f"{section}.html" if period == "day" else f"{section}-{period}.html"
 
 
 def write_pages(status):
@@ -1755,7 +2075,10 @@ def write_pages(status):
     graphs = active_graphs()
     has_ikea = bool(DIRIGERA_HUB.strip()) and os.path.exists(os.path.join(_ikea_dir(), "ikea-status.json"))
     sections = [("network", "Network", status_html() + usage_html(),
-                 [g for g in graphs if not g[0].startswith("ikea-")])]
+                 [g for g in graphs if not g[0].startswith(("ikea-", "server-"))])]
+    if SERVER_PAGE and os.path.exists(_server_file("server-status.json")):
+        host = html.escape(_load(_server_file("server-status.json"), {}).get("host") or "Server")
+        sections.append(("server", host, server_html(), [g for g in graphs if g[0].startswith("server-")]))
     if has_ikea:
         sections.append(("ikea", "IKEA", ikea_html(), [g for g in graphs if g[0].startswith("ikea-")]))
     else:   # IKEA turned off: remove its old pages
@@ -1821,6 +2144,7 @@ CONFIG_KEYS = {
     "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "USAGE_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
     "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int, "PING_TARGET": str,
+    "SERVER_PAGE": int, "SERVER_INTERFACES": str, "SERVER_DISKS": str,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
 
@@ -1880,6 +2204,14 @@ def print_summary(v):
         else "starts counting with the next run"))
     if v.get("data_usage_note"):
         print("    history: " + v["data_usage_note"])
+    if SERVER_PAGE:
+        sv = collect_server()
+        used, total = sv["mem"]
+        print(f"  server {sv['host']}: up {fmt_uptime(sv['uptime'])}, "
+              f"memory {used / 1e9 if used else 0:.1f}/{(total or 0) / 1e9:.1f} GB, "
+              f"disks {', '.join(sv['disks']) or 'none'}, "
+              f"network {', '.join(sv['net']) or 'none'}, "
+              f"temperatures {', '.join(f'{k} {t:.0f}°C' for k, t in sv['temps'].items()) or 'none found'}")
     if "ikea" in v:
         k = v["ikea"]
         print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
@@ -2006,6 +2338,11 @@ def main():
                 update_apps_rrd(collect_apps(read_key()))
             except Fail as e:
                 problems.append(str(e))
+            if SERVER_PAGE:
+                try:
+                    update_server_rrds(collect_server())
+                except (Fail, OSError) as e:
+                    problems.append(f"server page: {e}")
             if DIRIGERA_HUB.strip():
                 try:
                     update_ikea_rrds(collect_ikea())

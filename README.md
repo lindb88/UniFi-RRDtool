@@ -56,6 +56,26 @@ the pages on your LAN, block port 80 from outside in `pf.conf`.
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 `git pull` and running the installer again.
 
+## Server page
+
+A **Server** page (named after the machine, e.g. "ghost") shows the machine
+the dashboard runs on: a status box with uptime, CPU, memory, disk and the
+hottest temperature, and graphs for
+
+- **CPU** use in %
+- **Memory** used vs total
+- **Disk space** used in % per disk
+- **Network traffic** per network interface, in (solid) and out (dashed),
+  with totals
+- **Temperature** per sensor (CPU package, NVMe drives and so on, when the
+  machine has sensors)
+
+It works on Debian (`/proc`, `/sys`) and OpenBSD (`sysctl`, `vmstat`, `df`,
+`netstat`). Physical network interfaces and real disks are found
+automatically; to choose, set `SERVER_INTERFACES` (e.g. `eth0 wg0`) or
+`SERVER_DISKS` (e.g. `/ /home`) in `/etc/unifi-rrd/unifi-rrd.conf`. Set
+`SERVER_PAGE = 0` to turn the page off.
+
 ## IKEA DIRIGERA (optional)
 
 If you have an IKEA DIRIGERA hub, the dashboard can also show your IKEA
