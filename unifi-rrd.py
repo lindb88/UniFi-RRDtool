@@ -1155,21 +1155,33 @@ def collect_machines():
             continue
         mid = re.sub(r"[^A-Za-z0-9_-]", "", str(mod.get("id") or ""))
         path = os.path.join(base, f)
-        data = _load(path, None)
-        if not mid or not isinstance(data, dict):
+        env = _load(path, None)
+        if not mid or not isinstance(env, dict):
             continue
+        # The collector wraps the data: {"collected": time, "error": ..., "data": {...}}.
+        data = env.get("data") if isinstance(env.get("data"), dict) else (
+            {} if "data" in env else env)
         host = str(data.get("hostname") or "").split(".")[0].lower()
-        if host == me:
+        if host == me:   # this machine has its own, fuller graphs
             continue
-        try:
-            age = time.time() - os.path.getmtime(path)
-        except OSError:
-            age = None
+        age = None
+        if env.get("collected"):
+            try:
+                age = time.time() - datetime.datetime.fromisoformat(
+                    str(env["collected"]).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                age = None
+        if age is None:
+            try:
+                age = time.time() - os.path.getmtime(path)
+            except OSError:
+                pass
         mem = data.get("memory") or {}
         out[mid] = {
             "title": str(mod.get("title") or mid), "host": data.get("hostname"),
             "os": (data.get("os") or {}).get("name"),
-            "online": age is not None and age < 10 * 60,
+            "error": env.get("error") if isinstance(env.get("error"), str) else None,
+            "online": bool(data) and age is not None and age < 10 * 60,
             "uptime": num(data.get("uptime_seconds")),
             "cpu": num((data.get("cpu") or {}).get("usage_percent")),
             "load": (data.get("load") or [None])[0],
@@ -1221,7 +1233,7 @@ def machine_html(mid, m):
     root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
     rec = m.get("record") or {}
     if not m.get("online"):
-        tiles = [("Status", "Offline", "no fresh data from the Dashboard")]
+        tiles = [("Status", "Offline", (m.get("error") or "no fresh data from the Dashboard")[:120])]
     else:
         tiles = [("Uptime", fmt_uptime(m.get("uptime")) or "?",
                   f"longest {fmt_uptime(rec['seconds'])}" if rec.get("seconds") else ""),
