@@ -2508,6 +2508,9 @@ def draw(name, label, period, period_label, seconds):
                 "--slope-mode", "--border", "0", "--disable-rrdtool-tag",
                 "--font", "DEFAULT:8:DejaVu Sans Mono",
                 *COLORS, *opts, *defs)
+        # rrdtool creates the file with the caller's umask (027 under the
+        # installer), which would hide it from the web server.
+        os.chmod(tmp, 0o644)
         os.replace(tmp, out)
     finally:
         with contextlib.suppress(OSError):

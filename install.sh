@@ -256,7 +256,7 @@ fi
 echo "ok"
 
 say "6/6  First run and health check"
-runuser -u "$USER_NAME" -- "$BIN" || echo "(the first run reported a problem; see above)"
+(umask 022; runuser -u "$USER_NAME" -- "$BIN") || echo "(the first run reported a problem; see above)"
 runuser -u "$USER_NAME" -- "$BIN" --health || true
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')

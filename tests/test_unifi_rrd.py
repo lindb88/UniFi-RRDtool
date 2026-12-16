@@ -884,6 +884,15 @@ class HtmlTests(Base):
                 self.assertNotIn(raw, text, f"{raw} unescaped in {name}")
         self.assertIn("&lt;script&gt;", pages["index.html"])
 
+    def test_graphs_are_readable_by_the_web_server_whatever_the_umask(self):
+        self.m.create_rrd()
+        old = os.umask(0o077)
+        try:
+            self.m.draw("cpu", "CPU", "day", "Day", 86400)
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(os.path.join(self.web, "cpu-day.png")).st_mode & 0o777, 0o644)
+
     def test_failed_graph_leaves_no_temporary_file(self):
         self.m.create_rrd()
         os.environ["FAKE_RRD_FAIL"] = "graph"

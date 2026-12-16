@@ -36,7 +36,7 @@ ask()  { # ask "question" "default" -> answer in $REPLY
     read -r REPLY || true
     [ -n "$REPLY" ] || REPLY=$2
 }
-as_user() { su -s /bin/sh "$USER_NAME" -c "$*"; }
+as_user() { (umask 022; su -s /bin/sh "$USER_NAME" -c "$*"); }
 yes_no() { case $1 in y|Y|yes|Yes|j|J|ja|Ja) return 0 ;; *) return 1 ;; esac; }
 # valid SETTING VALUE: the same checks unifi-rrd.py makes when it reads the settings
 valid() {
