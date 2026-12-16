@@ -94,6 +94,10 @@ doesn't report them), and other machines' CPU and network are the
 Dashboard's 30-second readings, taken every 5 minutes. Set `DASHBOARD_DATA`
 to another folder, or to `off`.
 
+With more than one machine, the Servers page starts with **Uptime, all
+servers**: one line per machine with its uptime now, its longest in the
+period shown and its longest ever recorded.
+
 ## IKEA DIRIGERA (optional)
 
 If you have an IKEA DIRIGERA hub, the dashboard can also show your IKEA

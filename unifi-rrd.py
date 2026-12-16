@@ -1251,6 +1251,37 @@ def machine_html(mid, m):
                 f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>")
 
 
+def _uptime_sources():
+    """[(label, rrd path, uptime record)] for this machine and each Dashboard machine."""
+    out = []
+    path = _server_file("server-uptime.rrd")
+    if os.path.exists(path):
+        sv = _load(_server_file("server-status.json"), {})
+        out.append((sv.get("host") or "This server", path, sv.get("record") or {}))
+    saved = _load(_server_file("machines.json"), {})
+    for mid in saved.get("order") or []:
+        path = _server_file(f"m-{mid}-uptime.rrd")
+        if os.path.exists(path):
+            m = (saved.get("machines") or {}).get(mid) or {}
+            out.append((m.get("title") or mid, path, m.get("record") or {}))
+    return out
+
+
+def all_uptime_defs():
+    d = ["COMMENT:                          Now     Longest here    Longest ever\\n"]
+    for i, (label, path, rec) in enumerate(_uptime_sources()):
+        q = path.replace(":", "\\:")
+        label = label.replace(":", " ").replace("\\", "/")[:24]
+        ever = f"{rec['seconds'] / 86400:8.1f} days" if rec.get("seconds") else "         -"
+        d += [f"DEF:u{i}={q}:uptime:AVERAGE", f"DEF:x{i}={q}:uptime:MAX",
+              f"CDEF:d{i}=u{i},86400,/", f"CDEF:dx{i}=x{i},86400,/",
+              f"VDEF:l{i}=d{i},LAST", f"VDEF:p{i}=dx{i},MAXIMUM",
+              f"LINE2:d{i}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
+              f"GPRINT:l{i}:%6.1lf d", f"GPRINT:p{i}:%10.1lf d",
+              f"COMMENT:   {ever}\\n"]
+    return ["--vertical-label", "days", "--lower-limit", "0", "--units-exponent", "0"], d
+
+
 def machine_graphs():
     """[(graph name, label)] per Dashboard machine, with an HTML heading first."""
     saved = _load(_server_file("machines.json"), {})
@@ -1530,6 +1561,8 @@ def active_graphs():
     if SERVER_PAGE:
         graphs += [g for g in SERVER_GRAPHS if os.path.exists(_server_file(g[0] + ".rrd"))]
         graphs += [g for g in machine_graphs() if g[0] != "__html__"]
+        if len(_uptime_sources()) > 1:
+            graphs.append(("servers-uptime", "Uptime, all servers"))
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -1845,6 +1878,8 @@ def _usage_defs(q, step):
 
 
 def graph_defs(name, period="day"):
+    if name == "servers-uptime":
+        return all_uptime_defs()
     if name.startswith(("server-", "m-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
@@ -2124,6 +2159,8 @@ def graph_defs(name, period="day"):
 def _graph_prefix(name):
     """What the graph title starts with: the host for server graphs, nothing for
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
+    if name == "servers-uptime":
+        return ""
     if name.startswith("server-"):
         return (_load(_server_file("server-status.json"), {}).get("host") or "Server") + " "
     if name.startswith("m-"):
@@ -2477,6 +2514,9 @@ def write_pages(status):
                 for mid in saved.get("order") or []]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
                                  f'<h2 class="machine" id="this">{host}</h2>')]
+            combined = [g for g in graphs if g[0] == "servers-uptime"]
+            mine = [mine[0][:1] + (mine[0][1].split("<h2")[0],)] + combined + [
+                ("__html__", '<h2' + mine[0][1].split("<h2", 1)[1])]
             sections.append(("server", "Servers", "",
                              mine + [("__html__", server_html())]
                              + [g for g in graphs if g[0].startswith("server-")] + others))
