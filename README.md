@@ -45,6 +45,70 @@ draws nine graphs:
   Identification (DPI) turned on in UniFi. It counts all traffic the
   gateway identifies, also between your own networks, so it can be more
   than what goes over the internet line.
+Above the graphs, a status box shows how many UniFi devices you have
+(gateways, switches, access points) and the ports on all of them: total,
+used (link up) and free.
+
+The main page (`index.html`) is an overview with a card per section
+(Network, Servers, IKEA). Each section has day, month, quarter and year
+pages.
+
+## Install
+
+On the Debian server (Debian 12 or 13):
+
+```
+git clone https://github.com/lindb88/UniFi-RRDtool.git
+su -                                   # become root (the dash matters)
+sh /home/YOU/UniFi-RRDtool/install.sh  # the folder you cloned into
+```
+
+The installer asks for the router's address, the API key, a page title,
+your internet speed and (optionally) the IKEA hub. Make the API key first
+in UniFi Network under **Settings > Control Plane > Integrations**. Every
+answer is checked; a wrong one is asked again.
+
+Everything else is automatic: it installs rrdtool and Apache if they're
+missing, creates the `unifi-rrd` user and folders, fetches the router's
+certificate fingerprint, tests the connection, sets up cron and Apache, and
+draws the first graphs. It ends with a health check. At the end it prints
+the page address, e.g. `http://192.168.1.10/router/`.
+
+**Upgrading:** `git pull` in the folder, then run `install.sh` again. Your
+settings, API key, collected data and Apache config are kept. The new
+script is tested before it replaces the running one: if the test fails,
+the old version keeps running. The Apache config is only written on the
+first install, so your own changes stay; if the shipped one has changed,
+the installer shows how to compare them.
+
+**Changing settings:** run `install.sh --reconfigure` (only the settings it
+asks about change; the rest of the file is left as it is), or edit
+`/etc/unifi-rrd/unifi-rrd.conf` directly. The script checks every setting
+when it starts and stops with a clear message if one is wrong.
+
+**Internet speed:** `INTERNET_DOWN_MBIT` and `INTERNET_UP_MBIT` (0 = not set).
+
+The Apache config allows only private (LAN) addresses, so the pages are not
+public unless you change that in `/etc/apache2/conf-available/unifi-rrd.conf`.
+It also refuses data files (`.json`, `.rrd`, `.state`, `.log`, backups,
+temporary files) and sends security headers (no framing, no scripts, no
+outside content). The graphs fill in as data arrives: the bandwidth line
+needs two runs (10 minutes) before it shows anything.
+
+## Install on OpenBSD
+
+```
+git clone https://github.com/lindb88/UniFi-RRDtool.git
+doas sh UniFi-RRDtool/install-openbsd.sh
+```
+
+(`install.sh` also works: on OpenBSD it hands over to `install-openbsd.sh`.)
+It asks the same questions and then:
+
+- installs `python3` and `rrdtool` with `pkg_add`
+- creates the `_unifirrd` user, `/var/db/unifi-rrd` for the data and
+  `/var/www/unifi-rrd` for the pages
+- installs a cron job in `_unifirrd`'s crontab (`crontab -u _unifirrd -l`)
 - **httpd:** if there is no `/etc/httpd.conf`, writes one that serves the
   pages at `/router/` and starts httpd. If you already have one, it is
   left alone, and the installer prints the two `location` blocks to paste
@@ -55,6 +119,46 @@ the pages on your LAN, block port 80 from outside in `pf.conf`.
 
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 `git pull` and running the installer again.
+
+## Checking that it works
+
+As root on Debian (on OpenBSD: `doas -u _unifirrd unifi-rrd.py ...`):
+
+```
+runuser -u unifi-rrd -- unifi-rrd.py --health   # exit 0 = ok, 1 = warnings, 2 = problems
+runuser -u unifi-rrd -- unifi-rrd.py --check    # fetch once, print a summary, write nothing
+```
+
+`--health` reads `health.json` (written by every run) and checks that the
+last run is recent, which parts are failing and since when, that every RRD
+file is being updated, that the graphs are fresh, and that the API key and
+settings are not readable by other users.
+
+Each run logs to `/var/lib/unifi-rrd/unifi-rrd.log` (`/var/db/unifi-rrd` on
+OpenBSD; 1 MB, 3 old files kept): files created, settings tuned, recoveries,
+and every failure with its reason. API keys and tokens are never logged.
+
+A run is split into parts (UniFi, flows, top apps, data usage, server,
+IKEA, graphs, and so on). One failing part doesn't stop the others. cron
+mails root only when a part starts failing or works again, not every five
+minutes. The page footer only says that the last poll failed; the reason is
+in the log and in `--health`, not on the page.
+
+Run the script as the service user, not as root: as root it refuses to run
+(set `UNIFI_RRD_ALLOW_ROOT=1` if you really mean it), so that files root
+creates can't lock the service user out later.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests -v
+```
+
+The tests use a mocked UniFi API, a local HTTPS server with a throwaway
+certificate, temporary folders and a fake rrdtool (`tests/fake_rrdtool.py`)
+that can be told to fail, so they never touch a real gateway or your data.
+If the real rrdtool is installed, one more test creates every RRD and draws
+every graph with it.
 
 ## Server page
 
@@ -159,13 +263,19 @@ pairing times out, check that your network's MTU is 1500.
   WAN usage history of their own (their `stat/report` usage reports are
   empty), so for the days before you installed, the script uses the only
   history they keep: Traffic Identification. That measures the clients'
-  traffic as the gateway recognised it, not the WAN port, so it is first
-  compared with what the script itself has counted over its first full day
-  (the same hours on both sides). If the two are within 80–125% of each other (with or without the "Network
-  protocols" category, which is often traffic inside your own network), up to a year of earlier days is filled
-  in, scaled by their ratio (`usage-history.rrd`); otherwise nothing is
-  filled in and the reason is shown. Filling in runs a little each run, so
-  it can take half an hour, and starts after a full day of counting. To redo it, delete `usage.state`.
+  traffic as the gateway recognised it, not the WAN port, and usually sees
+  only part of it (often about half: encrypted and unrecognised traffic is
+  missed). So it is first compared, day by day, with what the script itself
+  counted on the WAN over its first 3 full days. If the share it sees is
+  steady (the highest day at most 30% above the lowest, and between 25% and
+  150% overall, with or without the "Network protocols" category, which is
+  often traffic inside your own network), up to a year of earlier days is
+  filled in, scaled up by that share (`usage-history.rrd`) and marked `~`;
+  otherwise nothing is filled in and the reason is shown. Filling in runs a
+  little each run, so it can take half an hour, and starts after 3 full
+  days of counting. To start data usage again, delete `usage.state`: the old files are kept as
+  `*.bak-DATE` copies, not deleted. If `usage.state` is damaged, the days
+  counted so far are kept and counting goes on from the next run.
 - **Access points** are kept in `aps.rrd` as bytes per second per AP,
   names in `ap-names.json`. Many APs (for example the U6-LR and UAP-AC-Lite)
   report no byte totals at the top level, so the script uses a running
@@ -191,11 +301,42 @@ pairing times out, check that your network's MTU is 1500.
   summed over the period shown (rrdtool `TOTAL`); 1 GB = 1,000,000,000 bytes.
 - **Settings** live in `/etc/unifi-rrd/unifi-rrd.conf` (`CONSOLE`,
   `FINGERPRINT`, `API_KEY_FILE`, `TITLE`, `POE_BUDGET`, and optionally
-  `GRAPH_WIDTH`, `GRAPH_HEIGHT`, `RRD_FILE`, `POE_RRD_FILE`, `WEB_DIR`).
+  `GRAPH_WIDTH`, `GRAPH_HEIGHT`, `RRD_FILE`, `POE_RRD_FILE`, `WEB_DIR`,
+  `INTERNET_DOWN_MBIT`, `INTERNET_UP_MBIT`, `PING_TARGET`, `DIRIGERA_HUB`,
+  `DASHBOARD_DATA`, server settings). The file and the API key are readable
+  only by root and the `unifi-rrd` group, outside the web folder.
+  `unifi-rrd.py --validate SETTING VALUE` checks a single value.
+- **Security:** every request to the console checks its certificate
+  against `FINGERPRINT`; there is no way to turn that off. Answers larger
+  than 5 MB, redirects, and lists that don't page through correctly are
+  refused. Page titles, device names and machine names are escaped on the
+  pages, and the Dashboard files are read only from inside `DASHBOARD_DATA`.
 - **Redraws**: day graphs every run, month every 30 minutes, quarter every 2
   hours, year every 6 hours. `unifi-rrd.py --graphs` redraws everything now.
-- If a poll fails, the graphs are still redrawn (with a gap), the page
-  footer says what went wrong, and cron mails the error to root.
+- If a poll fails, the graphs are still redrawn (with a gap) and the
+  failure is logged (see *Checking that it works*).
+- **No double counting.** Flows, top apps, data usage and access points
+  each continue from the last time stored in their RRD file. A run saves
+  its progress only after the RRD write succeeded, so a failed write is
+  retried next run, and a run that stops halfway counts nothing twice.
+  State files are written to a temporary file and renamed, so a crash
+  leaves the old or the new file, never half of one. After a long gap
+  (more than a few hours) flows and apps start again from now instead of
+  putting the whole gap into one value.
+- **Several sites:** clients, counters and PoE are added up over all sites.
+  The internet counts as down if any site's gateway reports it down, up if
+  at least one reports it up and none down, and unknown (a gap) if a site
+  can't be read.
+- **Bad values** from the API (negative, not a number, out of range) are
+  stored as unknown, never as zero. The WAN counters have an upper limit of
+  10 Gbit/s, so a glitch can't draw a huge spike, and if the set of WAN ports
+  changes (a second WAN added) one sample is skipped instead of jumping.
+- **Older RRD files** are upgraded in place with `rrdtool tune` (new data
+  sources, upper limits); they are never deleted or recreated.
+- **HTTPS for the pages:** the pages are plain HTTP on your LAN by default.
+  To use HTTPS, enable it in Apache as for any other site (`a2enmod ssl`
+  and a certificate, e.g. from your own CA or Let's Encrypt); nothing in
+  this project needs changing.
 
 ## Files
 
@@ -206,6 +347,7 @@ pairing times out, check that your network's MTU is 1500.
 | `unifi-rrd.py` | `/usr/local/bin/unifi-rrd.py` |
 | `unifi-rrd.cron` | `/etc/cron.d/unifi-rrd` |
 | `apache-unifi-rrd.conf` | `/etc/apache2/conf-available/unifi-rrd.conf` |
+| `tests/` | (not installed) |
 
 ## License
 
