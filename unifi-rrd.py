@@ -86,13 +86,17 @@ GRAPH_HEIGHT = 200
 
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import glob
 import hashlib
 import html
+import logging
+import logging.handlers
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -100,10 +104,11 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
-VERSION = "1.0"
+VERSION = "2.0"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -138,6 +143,10 @@ GRAPHS = [
 
 class Fail(Exception):
     pass
+
+
+log = logging.getLogger("unifi-rrd")
+log.addHandler(logging.NullHandler())
 
 
 # -------------------------------------------------------------- the API --
@@ -183,9 +192,9 @@ def print_fingerprint(url):
 
 
 def get_json(path, key, post=None):
-    """GET (or, with post, POST as JSON) one path on the console; a new
-    connection each time, so every request goes through the certificate
-    check."""
+    """GET (or, with post, POST as JSON) one path on the console and return
+    the JSON object it answers with. A new connection each time, so every
+    request goes through the certificate check. Never logs the key."""
     pinned = FINGERPRINT.strip().lower() != "system"
     if pinned and not _norm_fp(FINGERPRINT):
         raise Fail("FINGERPRINT is not set; run: unifi-rrd.py --fingerprint " + CONSOLE)
@@ -208,45 +217,128 @@ def get_json(path, key, post=None):
         conn.request("POST" if post is not None else "GET", path, body=data, headers=headers)
         resp = conn.getresponse()
         body = resp.read(MAX_BYTES + 1)
+    except socket.timeout:
+        raise Fail(f"the console did not answer within {TIMEOUT} seconds")
     except (OSError, ssl.SSLError, http.client.HTTPException) as e:
-        raise Fail(f"request to the console failed: {e}")
+        raise Fail(f"request to the console failed: {type(e).__name__}: {e}")
     finally:
         conn.close()
+    where = path.split("?")[0]
     if resp.status in (401, 403):
-        raise Fail(f"the console refused the API key (HTTP {resp.status})")
+        raise Fail(f"the console refused the API key (HTTP {resp.status}) for {where}")
     if resp.status == 404:
-        raise Fail(f"not found on the console (HTTP 404): {path.split('?')[0]}; "
+        raise Fail(f"not found on the console (HTTP 404): {where}; "
                    "check CONSOLE and update UniFi Network")
+    if 300 <= resp.status < 400:
+        raise Fail(f"the console redirected the request (HTTP {resp.status}) for {where}; "
+                   "check CONSOLE (it must be the UniFi OS console itself)")
+    if resp.status == 429:
+        raise Fail(f"the console asked to slow down (HTTP 429) for {where}")
     if resp.status != 200:
-        raise Fail(f"HTTP {resp.status} from the console for {path.split('?')[0]}")
+        raise Fail(f"HTTP {resp.status} from the console for {where}")
     if len(body) > MAX_BYTES:
-        raise Fail("answer from the console is too large")
+        raise Fail(f"answer from the console is larger than {MAX_BYTES >> 20} MB for {where}")
     try:
-        return json.loads(body)
-    except ValueError:
-        raise Fail("the console did not answer with JSON")
+        ans = json.loads(body)
+    except (ValueError, RecursionError):
+        raise Fail(f"the console did not answer with JSON for {where}")
+    if not isinstance(ans, dict):
+        raise Fail(f"unexpected answer from the console for {where} (not a JSON object)")
+    return ans
 
 
 def get_all(path, key):
-    """Read every page of an integration API list."""
-    items, offset = [], 0
+    """Read every page of an integration API list. Fails rather than return a
+    list it knows is incomplete, and stops a pagination that does not advance."""
+    items, offset, total, first_ids = [], 0, None, set()
     for _ in range(MAX_PAGES):
         page = get_json(f"{path}?offset={offset}&limit={PAGE_SIZE}", key)
-        data = page.get("data") or []
+        data = page.get("data")
+        if data is None and page.get("totalCount") in (0, None):
+            data = []
+        if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
+            raise Fail(f"unexpected answer from the console for {path} (no list of items)")
+        tc = page.get("totalCount")
+        if tc is not None:
+            if isinstance(tc, bool) or not isinstance(tc, int) or tc < 0:
+                raise Fail(f"unexpected answer from the console for {path} (bad totalCount)")
+            total = tc
+        if data:
+            marker = json.dumps(data[0], sort_keys=True)
+            if marker in first_ids:
+                raise Fail(f"the console's list {path} does not advance between pages")
+            first_ids.add(marker)
         items.extend(data)
         offset += len(data)
-        if not data or offset >= int(page.get("totalCount") or 0):
+        if not data:
             break
+        if total is not None and offset >= total:
+            break
+        if total is None and len(data) < PAGE_SIZE:
+            break
+    else:
+        raise Fail(f"the console's list {path} has more than {MAX_PAGES} pages")
+    if total is not None and offset < total:
+        raise Fail(f"the console's list {path} is incomplete ({offset} of {total} items)")
     return items
 
 
-def num(v):
-    """A number from the API (they sometimes arrive as strings), or None."""
+def num(v, lo=None, hi=None):
+    """A finite number from the API (they sometimes arrive as strings), or
+    None for anything missing, invalid, NaN, infinite or outside [lo, hi]."""
+    if isinstance(v, bool):
+        return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return f if f == f else None  # NaN -> None
+    if not math.isfinite(f):
+        return None
+    if (lo is not None and f < lo) or (hi is not None and f > hi):
+        return None
+    return f
+
+
+def cnt(v):
+    """A count, size, counter or power: a finite number that is not negative."""
+    return num(v, lo=0)
+
+
+_RUN_CACHE = {}   # per process: the site list, the API key, RRD data sources
+
+
+def site_list(key):
+    """The console's sites, fetched once per run."""
+    if "sites" not in _RUN_CACHE:
+        sites = get_all(API + "/sites", key)
+        if not sites:
+            raise Fail("the console lists no sites")
+        _RUN_CACHE["sites"] = sites
+    return _RUN_CACHE["sites"]
+
+
+def site_refs(key):
+    """The sites' names in the classic and v2 APIs ("default", ...)."""
+    return [str(x.get("internalReference") or "default") for x in site_list(key)]
+
+
+WWW_UP = ("ok", "warning")       # the internet works (warning: slow, still up)
+WWW_DOWN = ("error", "critical")  # the internet is down
+
+
+def combine_health(results):
+    """Internet up (100), down (0) or unknown (None) from the sites' health.
+    results: one per site, each "up", "down", "none" (the site has no gateway
+    or no status) or "failed" (its health could not be read). Down wins over
+    up; a site whose health could not be read makes the answer unknown, so a
+    missing answer is never taken as an outage or as working."""
+    if not results or "failed" in results:
+        return None
+    if "down" in results:
+        return 0
+    if "up" in results:
+        return 100
+    return None
 
 
 def collect(key):
@@ -255,17 +347,15 @@ def collect(key):
              wired=0, wireless=0, vpn=0, uptime=None, gateways=0,
              devices={}, ports_total=0, ports_used=0,
              poe=None, poe_budget=None, switches=0, poe_ports={}, poe_port_names={}, aps={}, ap_names={},
-             latency=None, internet_up=None, drops=None)
+             latency=None, internet_up=None, drops=None, wan_ports=[])
 
-    sites = get_all(API + "/sites", key)
-    if not sites:
-        raise Fail("the console lists no sites")
+    sites = site_list(key)
     refs = []
     for site in sites:
-        refs.append(site.get("internalReference") or "default")
+        refs.append(str(site.get("internalReference") or "default"))
         sid = urllib.parse.quote(str(site.get("id", "")), safe="")
         for c in get_all(f"{API}/sites/{sid}/clients", key):
-            t = str(c.get("type", "")).upper()
+            t = str(c.get("type", "")).upper()   # get_all returns only dicts
             if t == "WIRED":
                 v["wired"] += 1
             elif t == "WIRELESS":
@@ -273,25 +363,42 @@ def collect(key):
             elif t in ("VPN", "TELEPORT"):   # VPN server clients and Teleport
                 v["vpn"] += 1
 
-    # Internet health: latency, up/down and connection drops.
+    # Internet health per site: up/down, latency and the connection-drop counter.
+    results, latencies, drops, drops_complete = [], [], 0, True
     for ref in refs:
         try:
             h = get_json(f"/proxy/network/api/s/{urllib.parse.quote(ref, safe='')}/stat/health", key)
-        except Fail:
-            continue  # the other graphs still get their data
-        for sub in h.get("data") or []:
-            if sub.get("subsystem") != "www":
-                continue
+        except Fail as e:
+            log.warning("internet health of site %s could not be read: %s", ref, e)
+            results.append("failed")
+            drops_complete = False
+            continue
+        www = [sub for sub in h.get("data") or [] if isinstance(sub, dict) and sub.get("subsystem") == "www"]
+        if not www:
+            results.append("none")
+            continue
+        for sub in www:
             status = str(sub.get("status", "")).lower()
-            if status in ("ok", "warning"):
-                v["internet_up"] = 100
-                if v["latency"] is None:
-                    v["latency"] = num(sub.get("latency"))
-            elif status and v["internet_up"] is None:
-                v["internet_up"] = 0
-            d = num(sub.get("drops"))
-            if d is not None:
-                v["drops"] = (v["drops"] or 0) + d
+            if status in WWW_UP:
+                results.append("up")
+                lat = num(sub.get("latency"), lo=0, hi=60000)
+                if lat is not None:
+                    latencies.append(lat)
+            elif status in WWW_DOWN:
+                results.append("down")
+            else:
+                results.append("none")   # "unknown" or missing: not counted either way
+            d = cnt(sub.get("drops"))
+            if d is None:
+                drops_complete = False
+            else:
+                drops += d
+    v["internet_up"] = combine_health(results)
+    if latencies:
+        v["latency"] = sum(latencies) / len(latencies)
+    # A counter summed over sites is only meaningful when every site gave its part;
+    # otherwise the sum would jump and look like many drops.
+    v["drops"] = drops if drops_complete and any(r in ("up", "down", "none") for r in results) else None
 
     rx = tx = 0
     for ref in refs:
@@ -303,9 +410,11 @@ def collect(key):
             # Access points: traffic through each AP. Many APs list no byte totals at
             # the top level (only switches and gateways do), so look for a running
             # total in a few places and keep the AP's live rate (bytes-r) as fallback.
+            if not isinstance(dev, dict):
+                continue
             if dev.get("type") == "uap":
                 counter, source = _ap_counter(dev)
-                rate = num(dev.get("bytes-r"))
+                rate = cnt(dev.get("bytes-r"))
                 if counter is not None or rate is not None:
                     mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-6:] or "000000"
                     v["aps"][f"ap{mac}"] = (counter, source, rate)
@@ -322,15 +431,15 @@ def collect(key):
             for p in dev.get("port_table") or []:
                 if not (isinstance(p, dict) and p.get("port_poe")):
                     continue
-                w = num(p.get("poe_power"))
+                w = num(p.get("poe_power"), lo=0, hi=1000)
                 idx = p.get("port_idx")
-                if w is None or not isinstance(idx, int):
+                if w is None or not isinstance(idx, int) or isinstance(idx, bool):
                     continue
                 poe_ports.append((idx, w, str(p.get("name") or "")))
             if poe_ports and dev.get("type") != "uap":
                 v["switches"] += 1
                 v["poe"] = (v["poe"] or 0) + sum(w for _, w, _ in poe_ports)
-                budget = num(dev.get("total_max_power"))
+                budget = num(dev.get("total_max_power"), lo=0, hi=100000)
                 if budget:
                     v["poe_budget"] = (v["poe_budget"] or 0) + budget
                 mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-4:] or "0000"
@@ -343,29 +452,34 @@ def collect(key):
                         label += f" {pname}"
                     v["poe_port_names"][ds] = (sw_name, idx, label)
 
-            ports = [p for k, p in dev.items()
+            ports = [(k, p) for k, p in sorted(dev.items())
                      if WAN_PORT.match(k) and isinstance(p, dict)
-                     and num(p.get("rx_bytes")) is not None and num(p.get("tx_bytes")) is not None]
+                     and cnt(p.get("rx_bytes")) is not None and cnt(p.get("tx_bytes")) is not None]
             if not ports:
                 continue  # not a gateway, or no WAN in use
             v["gateways"] += 1
-            rx += sum(int(num(p["rx_bytes"])) for p in ports)
-            tx += sum(int(num(p["tx_bytes"])) for p in ports)
+            rx += sum(int(cnt(p["rx_bytes"])) for _, p in ports)
+            tx += sum(int(cnt(p["tx_bytes"])) for _, p in ports)
+            # Which counters went into the sum: if this changes between runs, the
+            # sum jumps, so that run's WAN traffic is stored as unknown.
+            v["wan_ports"] += [f"{dev.get('mac', '?')}/{k}" for k, _ in ports]
 
             ss = dev.get("system-stats") or {}
             sysst = dev.get("sys_stats") or {}
             if v["cpu"] is None:
-                v["cpu"] = num(ss.get("cpu"))
+                v["cpu"] = num(ss.get("cpu"), lo=0, hi=100)
             if v["mem_total"] is None:
-                total = num(sysst.get("mem_total"))
-                pct = num(ss.get("mem"))
-                used = num(sysst.get("mem_used"))
+                total = cnt(sysst.get("mem_total"))
+                pct = num(ss.get("mem"), lo=0, hi=100)
+                used = cnt(sysst.get("mem_used"))
+                if used is not None and total and used > total:
+                    used = None
                 if total:
                     v["mem_total"] = total
                     # The percentage is what the UniFi UI shows; prefer it.
                     v["mem_used"] = total * pct / 100 if pct is not None else used
             if v["uptime"] is None:
-                v["uptime"] = num(dev.get("uptime"))
+                v["uptime"] = cnt(dev.get("uptime"))
 
     if v["gateways"]:
         v["rx"], v["tx"] = rx, tx
@@ -388,47 +502,55 @@ def _flows_state_file():
     return os.path.join(os.path.dirname(FLOWS_RRD_FILE), "flows.state")
 
 
-def collect_flows(key, sites=None, commit=True):
-    """Count the blocked flows per risk level logged since the last run.
-    Returns {"low": n, "medium": n, "high": n, "total": n, "seconds": s},
-    or None if the last run was too recent to count a useful window."""
-    now = int(time.time()) - FLOW_DELAY
-    start = None
-    try:
-        with open(_flows_state_file()) as fh:
-            start = int(json.load(fh)["to"])
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    if start is None or not (now - FLOW_MAX_WINDOW <= start <= now):
-        start = now - STEP
-    if commit and now - start < STEP // 2:
-        return None  # run too soon after the last one; count it next time
-    if sites is None:
-        sites = [s.get("internalReference") or "default" for s in get_all(API + "/sites", key)]
+def flows_window(now=None):
+    """(start, end) of the flows not stored yet, or None if the last run was
+    too recent. The flows RRD's last update is the checkpoint: a window only
+    counts as done once it is in the RRD, so a failed write is retried and a
+    crash after the write cannot count it twice."""
+    end = int(now if now is not None else time.time()) - FLOW_DELAY
+    last = rrd_last(FLOWS_RRD_FILE)
+    if last is None:
+        st = _load(_flows_state_file(), {})
+        last = st.get("to") if isinstance(st.get("to"), int) else None
+    if last is None or last > end:
+        start = end - STEP
+    elif last < end - FLOW_MAX_WINDOW:
+        log.info("flows: %d minutes not stored (no run); counting from %d minutes ago",
+                 (end - last) // 60, STEP // 60)
+        start = end - STEP
+    else:
+        start = last
+    if end - start < STEP // 2:
+        return None
+    return start, end
 
+
+def collect_flows(key, window=None):
+    """Count the blocked flows per risk level in the window (start, end).
+    Returns {"low": n, "medium": n, "high": n, "total": n, "seconds": s,
+    "end": end}, or None if there is nothing to count yet. Writes nothing."""
+    window = window or flows_window()
+    if window is None:
+        return None
+    start, end = window
     counts = {r: 0 for r in FLOW_RISKS}
-    for site in sites:
+    for site in site_refs(key):
         path = f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic-flows"
         for risk in FLOW_RISKS:
             try:
                 ans = get_json(path, key, post={
-                    "timestampFrom": start * 1000, "timestampTo": now * 1000,
+                    "timestampFrom": start * 1000, "timestampTo": end * 1000,
                     "pageNumber": 0, "pageSize": 1, "risk": [risk],
                 })
             except Fail as e:
                 raise Fail(f"flows: {e}")
-            n = ans.get("total_element_count") if isinstance(ans, dict) else None
-            if not isinstance(n, int):
-                raise Fail("flows: unexpected answer from the console")
+            n = ans.get("total_element_count")
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise Fail("flows: unexpected answer from the console (no count)")
             counts[risk] += n
-
-    if commit:
-        tmp = _flows_state_file() + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump({"to": now}, fh)
-        os.replace(tmp, _flows_state_file())
     counts["total"] = sum(counts[r] for r in FLOW_RISKS)
-    counts["seconds"] = now - start
+    counts["seconds"] = end - start
+    counts["end"] = end
     return counts
 
 
@@ -461,48 +583,53 @@ def _app_group(cat):
     return "other"
 
 
-def collect_apps(key, sites=None, commit=True):
-    """Bytes per app group for each finished 5-minute bucket not counted yet.
-    Returns a list of (bucket end, {group: bytes}), oldest first."""
-    # The newest bucket may still be filling; count up to the one before it.
-    last_done = (int(time.time()) // APP_BUCKET) * APP_BUCKET - APP_BUCKET
-    first = None
-    try:
-        with open(_apps_state_file()) as fh:
-            first = int(json.load(fh)["done"])
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    if (not commit or first is None
-            or not (last_done - APP_MAX_BUCKETS * APP_BUCKET <= first <= last_done)):
-        first = last_done - APP_BUCKET  # --test always shows the newest finished bucket
-    if sites is None:
-        sites = [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
+def apps_buckets(newest_only=False, now=None):
+    """Ends of the finished 5-minute buckets not stored yet, oldest first. The
+    apps RRD's last update is the checkpoint, so a bucket only counts as done
+    once it is in the RRD (retries are safe; nothing is stored twice)."""
+    last_done = (int(now if now is not None else time.time()) // APP_BUCKET) * APP_BUCKET - APP_BUCKET
+    if newest_only:
+        return [last_done]
+    last = rrd_last(APPS_RRD_FILE)
+    if last is None:
+        st = _load(_apps_state_file(), {})
+        last = st.get("done") if isinstance(st.get("done"), int) else None
+    if last is None or last > last_done:
+        last = last_done - APP_BUCKET
+    elif last < last_done - APP_MAX_BUCKETS * APP_BUCKET:
+        log.info("top apps: %d minutes not stored (no run); catching up the last hour",
+                 (last_done - last) // 60)
+        last = last_done - APP_MAX_BUCKETS * APP_BUCKET
+    last -= last % APP_BUCKET
+    return list(range(last + APP_BUCKET, last_done + 1, APP_BUCKET))
 
+
+def collect_apps(key, ends):
+    """Bytes per app group for each bucket ending at one of ends.
+    Returns a list of (bucket end, {group: bytes}), oldest first. Writes nothing."""
     out = []
-    end = first + APP_BUCKET
-    while end <= last_done:
+    for end in ends:
         groups = {g[0]: 0 for g in APP_GROUPS}
-        for site in sites:
+        for site in site_refs(key):
             path = (f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic"
                     f"?start={(end - APP_BUCKET) * 1000}&end={end * 1000 - 1}&includeUnidentified=true")
             try:
                 ans = get_json(path, key)
             except Fail as e:
                 raise Fail(f"top apps: {e}")
-            for app in (ans.get("total_usage_by_app") or []) if isinstance(ans, dict) else []:
-                b = num(app.get("total_bytes"))
+            apps = ans.get("total_usage_by_app")
+            if not isinstance(apps, list):
+                raise Fail("top apps: unexpected answer from the console (no app list)")
+            for app in apps:
+                if not isinstance(app, dict):
+                    continue
+                b = cnt(app.get("total_bytes"))
                 if b is None:
-                    b = (num(app.get("bytes_received")) or 0) + (num(app.get("bytes_transmitted")) or 0)
+                    b = (cnt(app.get("bytes_received")) or 0) + (cnt(app.get("bytes_transmitted")) or 0)
                 cat = app.get("category")
-                groups[_app_group(int(cat) if isinstance(cat, (int, float)) else -1)] += b
+                groups[_app_group(int(cat) if isinstance(cat, (int, float)) and not isinstance(cat, bool)
+                                  else -1)] += b
         out.append((end, groups))
-        end += APP_BUCKET
-
-    if commit and out:
-        tmp = _apps_state_file() + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump({"done": out[-1][0]}, fh)
-        os.replace(tmp, _apps_state_file())
     return out
 
 
@@ -543,13 +670,43 @@ def _load(path, default):
 
 
 def _save(path, data):
-    with open(path + ".tmp", "w") as fh:
-        json.dump(data, fh)
-    os.replace(path + ".tmp", path)
+    """Write JSON atomically: a temporary file in the same folder, flushed to
+    disk, then renamed over the old one, so a crash leaves the old or the new
+    file, never half of one."""
+    write_atomic(path, json.dumps(data))
+
+
+def write_atomic(path, text):
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _sites(key):
-    return [x.get("internalReference") or "default" for x in get_all(API + "/sites", key)]
+    return site_refs(key)
+
+
+def keep_aside(path, why):
+    """Rename a file that is no longer used to path.bak-<date> instead of
+    deleting it, so no history is ever destroyed. Returns the new name."""
+    if not os.path.exists(path):
+        return None
+    new = f"{path}.bak-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    os.replace(path, new)
+    log.warning("kept %s aside as %s (%s)", os.path.basename(path), os.path.basename(new), why)
+    return new
 
 
 INTERNAL_CATEGORIES = {18, 19, 20}   # "Network protocols": often traffic inside your own network
@@ -563,11 +720,14 @@ def traffic_id_bytes(key, sites, start, end, exclude=()):
         path = (f"/proxy/network/v2/api/site/{urllib.parse.quote(site, safe='')}/traffic"
                 f"?start={int(start * 1000)}&end={int(end * 1000) - 1}&includeUnidentified=true")
         ans = get_json(path, key)
-        for app in (ans.get("total_usage_by_app") or []) if isinstance(ans, dict) else []:
-            if app.get("category") in exclude:
+        apps = ans.get("total_usage_by_app")
+        if not isinstance(apps, list):
+            raise Fail("Traffic Identification: unexpected answer from the console (no app list)")
+        for app in apps:
+            if not isinstance(app, dict) or app.get("category") in exclude:
                 continue
-            rx += num(app.get("bytes_received")) or 0
-            tx += num(app.get("bytes_transmitted")) or 0
+            rx += cnt(app.get("bytes_received")) or 0
+            tx += cnt(app.get("bytes_transmitted")) or 0
     return [rx, tx]
 
 
@@ -580,18 +740,34 @@ def _day_start(day):
 
 
 def update_usage(key, v):
-    """Count the WAN bytes since the last run, then fill in a little history."""
+    """Count the WAN bytes since the last run, then fill in a little history.
+
+    Order: the RRD first, then usage-days.json, then usage.state. If a run
+    stops after the RRD write but before the state is saved, the next run sees
+    that the RRD is newer than the state and starts counting again from the
+    current counters instead of counting that interval twice."""
     path = _usage_rrd()
-    st = _load(_usage_path("usage.state"), {})
-    days = _load(_usage_path("usage-days.json"), {})
+    state_path, days_path = _usage_path("usage.state"), _usage_path("usage-days.json")
+    st = _load(state_path, None)
+    days = _load(days_path, {})
     now = time.time()
+    if not isinstance(days, dict):
+        keep_aside(days_path, "it could not be read")
+        days = {}
+    if os.path.exists(state_path) and not isinstance(st, dict):
+        # Damaged state: keep the counted days and usage.rrd, keep the damaged
+        # file aside, and start counting again from the current counters.
+        log.warning("data usage: usage.state could not be read; counting goes on from now, "
+                    "the days counted so far are kept")
+        keep_aside(state_path, "it could not be read")
+        st = {"v": USAGE_VERSION, "first": now, "fill": {}}
+    st = st if isinstance(st, dict) else {}
     if st.get("v") != USAGE_VERSION:
-        # First run, or usage.rrd from the first version (gateway reports): start over.
-        for f in (path, path + ".state", _usage_path("usage.json"), _usage_path("usage-history.rrd")):
-            try:
-                os.remove(f)
-            except FileNotFoundError:
-                pass
+        # First run, or files from the first version (gateway reports): keep
+        # them aside, never delete them.
+        for f in (path, path + ".state", _usage_path("usage.json"), _usage_path("usage-history.rrd"),
+                  days_path):
+            keep_aside(f, "data usage started again")
         days = {}
         st = {"v": USAGE_VERSION, "first": now, "fill": {}}
     if not os.path.exists(path):
@@ -601,8 +777,14 @@ def update_usage(key, v):
 
     rx, tx = v.get("rx"), v.get("tx")
     if rx is not None and tx is not None:
-        last = st.get("last")
-        if last and rx >= last["rx"] and tx >= last["tx"] and 0 < now - last["t"] <= 2 * 86400:
+        last = st.get("last") if isinstance(st.get("last"), dict) else None
+        stored = rrd_last(path) or 0
+        if last and stored > last.get("t", 0) + 1:
+            log.warning("data usage: the last run stopped after storing its count; "
+                        "starting again from the current counters (no double counting)")
+            last = None
+        if (last and rx >= last["rx"] and tx >= last["tx"] and 0 < now - last["t"] <= 2 * 86400
+                and int(now) > stored):
             drx, dtx, dt = rx - last["rx"], tx - last["tx"], now - last["t"]
             rrdtool("update", path, f"{int(now)}:{drx / dt:.3f}:{dtx / dt:.3f}")
             # bytes down, up, seconds counted, and when this count started
@@ -614,8 +796,10 @@ def update_usage(key, v):
             day[0] += drx
             day[1] += dtx
             day[2] = "counted"
+            _save(_usage_path("usage-days.json"), days)
         # A counter that went down means the gateway restarted: start again from here.
         st["last"] = {"t": now, "rx": rx, "tx": tx}
+        _save(_usage_path("usage.state"), st)
 
     try:
         fill_history(key, v, st, days)
@@ -631,12 +815,9 @@ def fill_history(key, v, st, days):
         # when its WAN counters restart without the gateway restarting.
         fill.clear()
         fill["method"] = "counted"
-        for d in [d for d, row in days.items() if row[2] == "estimate"]:
+        for d in [d for d, row in days.items() if isinstance(row, list) and row[2:3] == ["estimate"]]:
             del days[d]
-        try:
-            os.remove(_usage_path("usage-history.rrd"))
-        except FileNotFoundError:
-            pass
+        keep_aside(_usage_path("usage-history.rrd"), "the estimate is made again")
     if fill.get("status") in ("done", "skipped"):
         return
     now = time.time()
@@ -679,20 +860,24 @@ def fill_history(key, v, st, days):
 
     hist = _usage_path("usage-history.rrd")
     started = time.time()
-    rows = []
-    while fill["next"] < first_day and time.time() - started < FILL_BUDGET:
-        day = fill["next"]
-        a = _day_start(day)
-        b = _day_start((datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat())
+    rows, new_days, nxt = [], {}, fill["next"]
+    while nxt < first_day and time.time() - started < FILL_BUDGET:
+        a = _day_start(nxt)
+        b = _day_start((datetime.date.fromisoformat(nxt) + datetime.timedelta(days=1)).isoformat())
         ti = traffic_id_bytes(key, sites, a, b, fill.get("exclude") or ())
         if sum(ti) > 0:
             est = [ti[0] * fill["factor"][0], ti[1] * fill["factor"][1]]
-            days[day] = [est[0], est[1], "estimate"]
+            new_days[nxt] = [est[0], est[1], "estimate"]
             rows.append(f"{int(b)}:{est[0] / (b - a):.3f}:{est[1] / (b - a):.3f}")
-            fill.setdefault("oldest", day)
-        fill["next"] = (datetime.date.fromisoformat(day) + datetime.timedelta(days=1)).isoformat()
+        nxt = (datetime.date.fromisoformat(nxt) + datetime.timedelta(days=1)).isoformat()
     if rows:
+        # --skip-past-updates: days already stored by an interrupted run are skipped.
         rrdtool("update", hist, "--skip-past-updates", *rows)
+    # Only now, with the RRD written, do the days count as done.
+    days.update(new_days)
+    if new_days:
+        fill.setdefault("oldest", min(new_days))
+    fill["next"] = nxt
     if fill["next"] >= first_day:
         # The first day itself: estimate the hours before counting started.
         a = _day_start(first_day)
@@ -948,7 +1133,7 @@ def _sds(prefix, key):
     return prefix + hashlib.sha1(key.encode()).hexdigest()[:10]
 
 
-def collect_server():
+def collect_server(commit=True):
     sv = {"host": socket.gethostname(), "uptime": _uptime(), "cpu": None,
           "mem": _mem(), "disks": _disks(), "net": _net(), "temps": _temps()}
     st = _load(_server_file("server.state"), {})
@@ -962,11 +1147,12 @@ def collect_server():
     ticks = _cpu_ticks()
     if ticks and st.get("cpu"):
         db, dt = ticks[0] - st["cpu"][0], ticks[1] - st["cpu"][1]
-        if dt > 0 and db >= 0:
+        if dt > 0 and 0 <= db <= dt:
             sv["cpu"] = 100.0 * db / dt
     if ticks:
         st["cpu"] = list(ticks)
-    _save(_server_file("server.state"), st)
+    if commit:   # --check reads only
+        _save(_server_file("server.state"), st)
     return sv
 
 
@@ -990,6 +1176,8 @@ def update_server_rrds(sv):
         net[_sds("r", ifc)], net[_sds("t", ifc)] = rx, tx
         names[_sds("r", ifc)] = names[_sds("t", ifc)] = ifc
     update_dynamic_rrd(_server_file("server-net.rrd"), net, dstype="DERIVE")
+    if net:
+        ensure_max(_server_file("server-net.rrd"), list(net), WAN_MAX_BYTES)
     temps = {}
     for label, v in sv["temps"].items():
         temps[_sds("c", label)] = v
@@ -1080,7 +1268,7 @@ def server_graph_defs(name):
     if kind == "disk":
         d = ["COMMENT:                          Used now   Average\\n"]
         for i, ds in enumerate(sources):
-            label = names.get(ds, ds).replace(":", " ")[:24]
+            label = legend(names.get(ds, ds), 0)[:24]
             d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE",
                   f"LINE2:{ds}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
                   f"GPRINT:{ds}l:%7.1lf%%", f"GPRINT:{ds}a:%7.1lf%%\\n"]
@@ -1098,7 +1286,7 @@ def server_graph_defs(name):
                 ds = _sds(kind, ifc)
                 if ds not in sources:
                     continue
-                label = f"{ifc} {word}".replace(":", " ")[:24]
+                label = legend(f"{ifc} {word}", 0)[:24]
                 d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
                       f"CDEF:{ds}b={ds},8,*", f"CDEF:{ds}xb={ds}x,8,*",
                       f"CDEF:{ds}g={ds},1000000000,/",
@@ -1111,7 +1299,7 @@ def server_graph_defs(name):
     if kind == "temp":
         d = ["COMMENT:                          Current   Average       Max\\n"]
         for i, ds in enumerate(sources):
-            label = names.get(ds, ds).replace(":", " ")[:24]
+            label = legend(names.get(ds, ds), 0)[:24]
             d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
                   f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
                   f"LINE2:{ds}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
@@ -1151,10 +1339,16 @@ def collect_machines():
     out = {}
     for mod in index.get("modules") or []:
         f = str(mod.get("file") or "")
-        if mod.get("type") != "server" or ".." in f or not f.endswith(".json"):
+        if mod.get("type") != "server" or not f.endswith(".json"):
             continue
-        mid = re.sub(r"[^A-Za-z0-9_-]", "", str(mod.get("id") or ""))
-        path = os.path.join(base, f)
+        mid = re.sub(r"[^A-Za-z0-9_-]", "", str(mod.get("id") or ""))[:64]
+        # Only files inside the Dashboard's data folder (no "..", no absolute
+        # paths, no symlinks pointing elsewhere).
+        root = os.path.realpath(base)
+        path = os.path.realpath(os.path.join(root, f))
+        if f.startswith("/") or ".." in f.split("/") or not path.startswith(root + os.sep):
+            log.warning("Dashboard: skipping %r (outside its data folder)", f)
+            continue
         env = _load(path, None)
         if not mid or not isinstance(env, dict):
             continue
@@ -1271,7 +1465,7 @@ def all_uptime_defs():
     d = ["COMMENT:                          Now     Longest here    Longest ever\\n"]
     for i, (label, path, rec) in enumerate(_uptime_sources()):
         q = path.replace(":", "\\:")
-        label = label.replace(":", " ").replace("\\", "/")[:24]
+        label = legend(label, 0)[:24]
         ever = f"{rec['seconds'] / 86400:8.1f} days" if rec.get("seconds") else "         -"
         d += [f"DEF:u{i}={q}:uptime:AVERAGE", f"DEF:x{i}={q}:uptime:MAX",
               f"CDEF:d{i}=u{i},86400,/", f"CDEF:dx{i}=x{i},86400,/",
@@ -1383,22 +1577,43 @@ def set_config(updates):
         if key in left:
             lines[i] = f"{key} = {left.pop(key)}"
     lines += [f"{k} = {v}" for k, v in left.items()]
-    tmp = CONFIG_FILE + ".tmp"
-    with open(tmp, "w") as fh:
-        fh.write("\n".join(lines) + "\n")
-    if st:
-        os.chmod(tmp, st.st_mode & 0o777)
-        try:
-            os.chown(tmp, st.st_uid, st.st_gid)
-        except PermissionError:
-            pass
-    os.replace(tmp, CONFIG_FILE)
+    _write_private(CONFIG_FILE, "\n".join(lines) + "\n",
+                   (st.st_mode & 0o777) if st else 0o640, st.st_uid if st else None,
+                   st.st_gid if st else None)
     globals().update(updates)
+
+
+def _write_private(path, text, mode, uid=None, gid=None):
+    """Write a settings or token file atomically with the given mode and owner,
+    never readable by others in between (the temporary file starts as 0600)."""
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
+                               dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if uid is not None or gid is not None:
+            try:
+                os.chown(tmp, -1 if uid is None else uid, -1 if gid is None else gid)
+            except PermissionError:
+                pass
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def pair_dirigera(hub):
     """Pair with the hub (press its button), save the token and settings."""
     global DIRIGERA_HUB
+    problem = check_setting("DIRIGERA_HUB", hub)
+    if problem:
+        raise Fail(problem)
     DIRIGERA_HUB = hub
     conn = _connect(_hub_base(), pinned=True)
     try:
@@ -1439,17 +1654,11 @@ def pair_dirigera(hub):
         raise Fail("pairing failed; the button press was not seen. If this keeps "
                    "timing out, check that the network's MTU is 1500.")
 
-    old = os.umask(0o027)
-    try:
-        with open(DIRIGERA_TOKEN_FILE + ".tmp", "w") as fh:
-            fh.write(token + "\n")
-    finally:
-        os.umask(old)
-    try:  # readable by the group that may read the settings
-        os.chown(DIRIGERA_TOKEN_FILE + ".tmp", 0, os.stat(os.path.dirname(CONFIG_FILE)).st_gid)
+    try:   # readable by root and the group that may read the settings
+        gid = os.stat(os.path.dirname(CONFIG_FILE)).st_gid
     except OSError:
-        pass
-    os.replace(DIRIGERA_TOKEN_FILE + ".tmp", DIRIGERA_TOKEN_FILE)
+        gid = None
+    _write_private(DIRIGERA_TOKEN_FILE, token + "\n", 0o640, 0 if os.geteuid() == 0 else None, gid)
     set_config({"DIRIGERA_HUB": hub, "DIRIGERA_FINGERPRINT": fp,
                 "DIRIGERA_TOKEN_FILE": DIRIGERA_TOKEN_FILE})
     say(f"Paired. Token saved in {DIRIGERA_TOKEN_FILE}; settings in {CONFIG_FILE}.")
@@ -1527,10 +1736,7 @@ def update_ikea_rrds(ik):
                     f"DS:lights:GAUGE:{HEARTBEAT}:0:U", f"DS:plugs:GAUGE:{HEARTBEAT}:0:U",
                     *_rras())
         rrdtool("update", path, f"N:{ik['lights_on']}:{ik['plugs_on']}")
-    with open(os.path.join(_ikea_dir(), "ikea-status.json.tmp"), "w") as fh:
-        json.dump({"devices": ik["devices"], "time": int(time.time())}, fh)
-    os.replace(os.path.join(_ikea_dir(), "ikea-status.json.tmp"),
-               os.path.join(_ikea_dir(), "ikea-status.json"))
+    _save(os.path.join(_ikea_dir(), "ikea-status.json"), {"devices": ik["devices"], "time": int(time.time())})
 
 
 def _ikea_labels():
@@ -1543,14 +1749,11 @@ def _ikea_labels():
 
 def _rrd_ds(path):
     """The data sources in an RRD, in the order they were added."""
-    if not os.path.exists(path):
-        return []
     try:
-        info = rrdtool("info", path) or ""
+        info = rrd_info(path)
     except Fail:
         return []
-    found = re.findall(r"^ds\[([^\]]+)\]\.index = (\d+)", info, re.M)
-    return [ds for ds, _ in sorted(found, key=lambda x: int(x[1]))]
+    return [ds for ds, _ in sorted(info.items(), key=lambda kv: int(kv[1].get("index", 0)))]
 
 
 def active_graphs():
@@ -1585,6 +1788,59 @@ def rrdtool(*args):
     if r.returncode != 0:
         raise Fail(f"rrdtool {args[0]} failed: {(r.stderr or r.stdout).strip()}")
     return r.stdout
+
+
+def rrd_last(path):
+    """When the RRD was last updated (unix time), or None if it does not exist."""
+    if not os.path.exists(path):
+        return None
+    out = rrdtool("last", path).strip()
+    try:
+        return int(out)
+    except ValueError:
+        raise Fail(f"rrdtool last {os.path.basename(path)}: unexpected answer")
+
+
+def rrd_info(path):
+    """{data source: {"type", "max", "min"}} of an RRD (cached per run)."""
+    cache = _RUN_CACHE.setdefault("info", {})
+    if path not in cache:
+        info = rrdtool("info", path) if os.path.exists(path) else ""
+        ds = {}
+        for m in re.finditer(r"^ds\[([^\]]+)\]\.(type|max|min|index) = (.*)$", info, re.M):
+            ds.setdefault(m.group(1), {})[m.group(2)] = m.group(3).strip().strip('"')
+        cache[path] = ds
+    return cache[path]
+
+
+def _forget_info(path):
+    _RUN_CACHE.setdefault("info", {}).pop(path, None)
+
+
+def ensure_ds(path, name, spec):
+    """Add a data source to an existing RRD (rrdtool tune keeps all history)."""
+    if name not in rrd_info(path):
+        rrdtool("tune", path, f"DS:{name}:{spec}")
+        _forget_info(path)
+        log.info("added data source %s to %s", name, os.path.basename(path))
+
+
+def ensure_max(path, names, maximum):
+    """Give counter data sources an upper limit, so a counter that jumps (a
+    reset, or a WAN port added to a sum) is stored as unknown instead of as
+    an impossible spike. Changes only the limit; history is kept."""
+    info = rrd_info(path)
+    todo = [n for n in names if n in info and info[n].get("max", "").lower() in ("nan", "")]
+    if todo:
+        args = []
+        for n in todo:
+            args += ["--maximum", f"{n}:{maximum}"]
+        rrdtool("tune", path, *args)
+        _forget_info(path)
+        log.info("set an upper limit on %s in %s", ", ".join(todo), os.path.basename(path))
+
+
+WAN_MAX_BYTES = 1250000000      # 10 Gbit/s: anything faster is a counter jump
 
 
 def _rras():
@@ -1628,12 +1884,14 @@ def update_dynamic_rrd(path, values, minmax="0:U", dstype="GAUGE"):
     if not os.path.exists(path):
         rrdtool("create", path, "--step", STEP, "--no-overwrite",
                 *[f"DS:{ds}:{dstype}:{HEARTBEAT}:{minmax}" for ds in sorted(values)], *_rras())
+        _forget_info(path)
     else:
-        info = rrdtool("info", path) or ""
-        have = set(re.findall(r"^ds\[([^\]]+)\]\.index", info, re.M))
+        have = set(rrd_info(path))
         new = [ds for ds in sorted(values) if ds not in have]
         if new and have:
             rrdtool("tune", path, *[f"DS:{ds}:{dstype}:{HEARTBEAT}:{minmax}" for ds in new])
+            log.info("added %d data source(s) to %s", len(new), os.path.basename(path))
+        _forget_info(path)
     order = sorted(values)
     rrdtool("update", path, "--template", ":".join(order),
             "N:" + ":".join("U" if values[ds] is None else
@@ -1651,22 +1909,20 @@ def _merge_names(path, new):
         pass
     if any(names.get(k) != v for k, v in new.items()):
         names.update(new)
-        with open(path + ".tmp", "w") as fh:
-            json.dump(names, fh)
-        os.replace(path + ".tmp", path)
+        _save(path, names)
 
 
 def _ap_counter(dev):
     """A running byte total for an AP, and where it came from, or (None, None)."""
-    r, t = num(dev.get("rx_bytes")), num(dev.get("tx_bytes"))
+    r, t = cnt(dev.get("rx_bytes")), cnt(dev.get("tx_bytes"))
     if r is not None and t is not None:
         return r + t, "device"
     vaps = [x for x in dev.get("vap_table") or [] if isinstance(x, dict)]
-    pairs = [(num(x.get("rx_bytes")), num(x.get("tx_bytes"))) for x in vaps]
+    pairs = [(cnt(x.get("rx_bytes")), cnt(x.get("tx_bytes"))) for x in vaps]
     if pairs and all(a is not None and b is not None for a, b in pairs):
         return sum(a + b for a, b in pairs), "vap"
-    up = dev.get("uplink") or {}
-    r, t = num(up.get("rx_bytes")), num(up.get("tx_bytes"))
+    up = dev.get("uplink") if isinstance(dev.get("uplink"), dict) else {}
+    r, t = cnt(up.get("rx_bytes")), cnt(up.get("tx_bytes"))
     if r is not None and t is not None:
         return r + t, "uplink"
     return None, None
@@ -1684,11 +1940,10 @@ def update_ap_rrd(v):
     base = os.path.dirname(RRD_FILE)
     _merge_names(os.path.join(base, "ap-names.json"), v["ap_names"])
     state_file = os.path.join(base, "aps.state")
-    try:
-        with open(state_file) as fh:
-            last = json.load(fh)
-    except (OSError, ValueError):
+    last = _load(state_file, {})
+    if not isinstance(last, dict):
         last = {}
+    stored = rrd_last(_ap_rrd()) or 0
     now = time.time()
     rates, keep = {}, {}
     for ds, (counter, source, live) in v["aps"].items():
@@ -1696,16 +1951,18 @@ def update_ap_rrd(v):
         prev = last.get(ds)
         if counter is not None:
             keep[ds] = [now, counter, source]
-            if (prev and prev[2] == source and counter >= prev[1]
-                    and 0 < now - prev[0] <= 3 * STEP):
+            # A state older than the RRD's last write means the run that wrote it
+            # stopped before saving its state: its counters are unknown, so use
+            # the live rate rather than count that interval twice.
+            if (isinstance(prev, list) and len(prev) == 3 and prev[2] == source
+                    and isinstance(prev[1], (int, float)) and counter >= prev[1]
+                    and prev[0] >= stored - 1 and 0 < now - prev[0] <= 3 * STEP):
                 rate = (counter - prev[1]) / (now - prev[0])
         if rate is None:
             rate = live   # first run, AP restarted, or no running total at all
         rates[ds] = rate
-    with open(state_file + ".tmp", "w") as fh:
-        json.dump(keep, fh)
-    os.replace(state_file + ".tmp", state_file)
     update_dynamic_rrd(_ap_rrd(), rates)   # GAUGE, bytes per second
+    _save(state_file, keep)                # only after the RRD has the values
 
 
 def update_poe_ports_rrd(v):
@@ -1730,12 +1987,15 @@ def create_flows_rrd():
 
 
 def update_flows_rrd(c):
+    """Store a window's counts at the window's end; that time is the next
+    window's start (see flows_window)."""
     if c is None:
         return
     # Scale to a 5-minute count, in case a run was late or a window was short.
     k = STEP / c["seconds"] if c["seconds"] > 0 else 1
     rrdtool("update", FLOWS_RRD_FILE,
-            "N:" + ":".join(f"{c[r] * k:.2f}" for r in FLOW_RISKS))
+            f"{c['end']}:" + ":".join(f"{c[r] * k:.2f}" for r in FLOW_RISKS))
+    _save(_flows_state_file(), {"to": c["end"]})   # for information; the RRD is the checkpoint
 
 
 def create_internet_rrd():
@@ -1749,26 +2009,26 @@ def create_internet_rrd():
 
 def ping(target, count=5):
     """(average ms, packet loss %) from the system's ping, or (None, None)."""
-    if not target:
+    if not target or target.startswith("-") or not HOST_RE.match(target):
         return None, None
     try:
-        r = subprocess.run(["ping", "-c", str(count), "-q", target], capture_output=True,
+        r = subprocess.run(["ping", "-c", str(count), "-q", "--", target] if not IS_OPENBSD else
+                           ["ping", "-c", str(count), "-q", target], capture_output=True,
                            text=True, timeout=count * 2 + 10,
                            env=dict(os.environ, LC_ALL="C"))
     except (OSError, subprocess.TimeoutExpired):
         return None, None
     loss = re.search(r"([\d.]+)% packet loss", r.stdout)
     rtt = re.search(r"= [\d.]+/([\d.]+)/", r.stdout)   # min/avg/max on Linux and OpenBSD
-    loss = float(loss.group(1)) if loss else None
+    loss = num(loss.group(1), lo=0, hi=100) if loss else None
     if loss is None:
         return None, None
-    return (float(rtt.group(1)) if rtt else None), loss
+    return (num(rtt.group(1), lo=0, hi=60000) if rtt else None), loss
 
 
 def update_internet_rrd(v):
-    f = lambda x: "U" if x is None else f"{x:.2f}"
-    if "loss" not in _rrd_ds(INTERNET_RRD_FILE):   # internet.rrd from before ping was used
-        rrdtool("tune", INTERNET_RRD_FILE, f"DS:loss:GAUGE:{HEARTBEAT}:0:100")
+    f = _rrd_value
+    ensure_ds(INTERNET_RRD_FILE, "loss", f"GAUGE:{HEARTBEAT}:0:100")   # from before ping was used
     fields = {"latency": f(v["latency"]), "up": f(v["internet_up"]),
               "drops": "U" if v["drops"] is None else str(int(v["drops"])),
               "loss": f(v.get("loss"))}
@@ -1784,11 +2044,14 @@ def create_apps_rrd():
 
 
 def update_apps_rrd(buckets):
+    """Store buckets at their end times. --skip-past-updates makes a retry of
+    buckets that were already stored (a partly finished earlier write) safe."""
     if not buckets:
         return
     rows = [f"{end}:" + ":".join(f"{groups[g[0]] / APP_BUCKET:.2f}" for g in APP_GROUPS)
             for end, groups in buckets]
     rrdtool("update", APPS_RRD_FILE, "--skip-past-updates", *rows)
+    _save(_apps_state_file(), {"done": buckets[-1][0]})   # for information
 
 
 def create_rrd():
@@ -1806,20 +2069,47 @@ def create_rrd():
     rrdtool("create", RRD_FILE, "--step", STEP, "--no-overwrite", *ds, *_rras())
 
 
+def legend(text, width=24):
+    """A name (device, port, disk, machine) made safe for an rrdtool legend:
+    rrdtool gives ':' and '\\' a meaning there, and control characters break
+    the graph, so they are replaced. Padded or cut to width."""
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).replace(":", " ").replace("\\", "/")
+    return f"{t[:width]:<{width}}" if width else t
+
+
+def _rrd_value(x, integer=False):
+    if x is None:
+        return "U"
+    return str(int(x)) if integer else f"{x:.2f}"
+
+
 def update_rrd(v):
-    def f(x, integer=False):
-        if x is None:
-            return "U"
-        return str(int(x)) if integer else f"{x:.2f}"
-    if "vpn" not in _rrd_ds(RRD_FILE):   # router.rrd made before VPN clients were counted
-        rrdtool("tune", RRD_FILE, f"DS:vpn:GAUGE:{HEARTBEAT}:0:U")
-    fields = {"rx": f(v["rx"], True), "tx": f(v["tx"], True), "cpu": f(v["cpu"]),
+    """router.rrd: WAN counters, gateway CPU and memory, clients."""
+    f = _rrd_value
+    ensure_ds(RRD_FILE, "vpn", f"GAUGE:{HEARTBEAT}:0:U")   # router.rrd from before VPN clients
+    ensure_max(RRD_FILE, ["rx", "tx"], WAN_MAX_BYTES)
+    rx, tx = v["rx"], v["tx"]
+    # If the set of WAN counters that make up the sum changed (a WAN port came
+    # or went), the sum jumps: store this run's traffic as unknown.
+    ports_file = os.path.join(os.path.dirname(RRD_FILE), "wan-ports.json")
+    seen = _load(ports_file, None)
+    ports = sorted(v.get("wan_ports") or [])
+    if rx is not None and isinstance(seen, list) and seen != ports:
+        log.info("WAN counters changed (%s -> %s); this run's WAN traffic is stored as unknown",
+                 ", ".join(seen) or "none", ", ".join(ports) or "none")
+        rx = tx = None
+    fields = {"rx": f(rx, True), "tx": f(tx, True), "cpu": f(v["cpu"]),
               "mem_used": f(v["mem_used"], True), "mem_total": f(v["mem_total"], True),
               "wired": str(v["wired"]), "wireless": str(v["wireless"]), "vpn": str(v["vpn"])}
     rrdtool("update", RRD_FILE, "--template", ":".join(fields), "N:" + ":".join(fields.values()))
-    rrdtool("update", POE_RRD_FILE, f"N:{f(v['poe'])}:{f(v['poe_budget'])}")
+    if v["rx"] is not None:
+        _save(ports_file, ports)
+
+
+def update_poe_rrd(v):
+    """poe.rrd (total and budget) and poe-ports.rrd (per port)."""
+    rrdtool("update", POE_RRD_FILE, f"N:{_rrd_value(v['poe'])}:{_rrd_value(v['poe_budget'])}")
     update_poe_ports_rrd(v)
-    update_ap_rrd(v)
 
 
 # ---------------------------------------------------------------- graphs --
@@ -2010,7 +2300,7 @@ def graph_defs(name, period="day"):
         d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
         for i, ds in enumerate(sources):
             col = PORT_COLORS[i % len(PORT_COLORS)]
-            label = labels.get(ds, ds).replace(":", " ").replace("\\", "/")[:24]
+            label = legend(labels.get(ds, ds), 0)[:24]
             d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
                   f"CDEF:{ds}b={ds},8,*", f"CDEF:{ds}xb={ds}x,8,*",
                   f"CDEF:{ds}g={ds},1000000000,/",
@@ -2049,7 +2339,7 @@ def graph_defs(name, period="day"):
         sources = _rrd_ds(path)
         for i, ds in enumerate(sources):
             col = PORT_COLORS[i % len(PORT_COLORS)]
-            label = labels.get(ds, ds).replace(":", " ").replace("\\", "/")[:24]
+            label = legend(labels.get(ds, ds), 0)[:24]
             d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"DEF:{ds}x={q}:{ds}:MAX",
                   f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE",
                   f"VDEF:{ds}n={ds},MINIMUM", f"VDEF:{ds}p={ds}x,MAXIMUM"]
@@ -2136,7 +2426,7 @@ def graph_defs(name, period="day"):
         ]
         for i, (ds, label) in enumerate(labels.items()):
             col = PORT_COLORS[i % len(PORT_COLORS)]
-            label = label.replace(":", " ").replace("\\", "/")[:24]
+            label = legend(label, 0)[:24]
             d += [f"DEF:{ds}={pq}:{ds}:AVERAGE", f"DEF:{ds}m={pq}:{ds}:MAX",
                   f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}m,MAXIMUM",
                   f"AREA:{ds}{col}C0:{label:<24}" + (":STACK" if i else ""),
@@ -2176,14 +2466,18 @@ def draw(name, label, period, period_label, seconds):
     out = os.path.join(WEB_DIR, f"{name}-{period}.png")
     tmp = out + ".tmp"
     opts, defs = graph_defs(name, period)
-    rrdtool("graph", tmp, "--imgformat", "PNG",
-            "--start", f"end-{seconds}", "--end", "now",
-            "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
-            "--title", f"{_graph_prefix(name)}{label}, last {period_label.lower()}",
-            "--slope-mode", "--border", "0", "--disable-rrdtool-tag",
-            "--font", "DEFAULT:8:DejaVu Sans Mono",
-            *COLORS, *opts, *defs)
-    os.replace(tmp, out)
+    try:
+        rrdtool("graph", tmp, "--imgformat", "PNG",
+                "--start", f"end-{seconds}", "--end", "now",
+                "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
+                "--title", f"{_graph_prefix(name)}{label}, last {period_label.lower()}",
+                "--slope-mode", "--border", "0", "--disable-rrdtool-tag",
+                "--font", "DEFAULT:8:DejaVu Sans Mono",
+                *COLORS, *opts, *defs)
+        os.replace(tmp, out)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)            # only left over when the graph failed
 
 
 def draw_due(force):
@@ -2287,10 +2581,7 @@ def _status_file():
 
 
 def save_status(v):
-    data = {k: v[k] for k in ("devices", "ports_total", "ports_used")}
-    with open(_status_file() + ".tmp", "w") as fh:
-        json.dump(data, fh)
-    os.replace(_status_file() + ".tmp", _status_file())
+    _save(_status_file(), {k: v[k] for k in ("devices", "ports_total", "ports_used")})
 
 
 def status_html():
@@ -2539,10 +2830,7 @@ def write_pages(status):
             for s_, l_ in [("overview", "Overview")] + [(x[0], x[1]) for x in sections])
 
     def write(name, text):
-        out = os.path.join(WEB_DIR, name)
-        with open(out + ".tmp", "w") as fh:
-            fh.write(text)
-        os.replace(out + ".tmp", out)
+        write_atomic(os.path.join(WEB_DIR, name), text)
 
     # The overview: one card per section with the latest figures.
     write("index.html", f"""<!DOCTYPE html>
@@ -2611,10 +2899,150 @@ def write_pages(status):
 </body>
 </html>
 """
-            out = os.path.join(WEB_DIR, _page_name(sec, period))
-            with open(out + ".tmp", "w") as fh:
-                fh.write(page)
-            os.replace(out + ".tmp", out)
+            write_atomic(os.path.join(WEB_DIR, _page_name(sec, period)), page)
+
+
+# ------------------------------------------------------- health and logs --
+# unifi-rrd.log (next to the RRDs, rotated at 1 MB, 3 kept) has every event.
+# health.json has, per part of the run, when it last worked and last failed.
+# Cron mail (stderr) only gets a line when a part starts failing or works
+# again, not the same error every 5 minutes.
+
+def _data_dir():
+    return os.path.dirname(RRD_FILE)
+
+
+def setup_logging():
+    log.setLevel(logging.INFO)
+    try:
+        h = logging.handlers.RotatingFileHandler(os.path.join(_data_dir(), "unifi-rrd.log"),
+                                                 maxBytes=1 << 20, backupCount=3)
+    except OSError as e:
+        print(f"unifi-rrd: cannot write the log: {e}", file=sys.stderr)
+        return
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    log.addHandler(h)
+
+
+class Health:
+    """Per part of the run: last success, last failure, the error, and since when."""
+
+    def __init__(self):
+        self.path = os.path.join(_data_dir(), "health.json")
+        h = _load(self.path, {})
+        self.h = h if isinstance(h, dict) else {}
+        self.changes = []
+        self.now = int(time.time())
+
+    def ok(self, part):
+        rec = self.h.setdefault(part, {})
+        if rec.get("failing"):
+            self.changes.append(f"{part}: working again")
+            log.info("%s: working again", part)
+        rec.update(last_ok=self.now, failing=False)
+
+    def fail(self, part, error):
+        error = str(error)
+        if error.lower().startswith(part.lower() + ": "):   # "flows: flows: ..." -> "flows: ..."
+            error = error[len(part) + 2:]
+        error = error[:500]
+        rec = self.h.setdefault(part, {})
+        if not rec.get("failing") or rec.get("error") != error:
+            self.changes.append(f"{part}: {error}")
+        if not rec.get("failing"):
+            rec["since"] = self.now
+        rec.update(last_fail=self.now, failing=True, error=error)
+        log.error("%s: %s", part, error)
+
+    def failing(self):
+        return sorted(p for p, r in self.h.items() if isinstance(r, dict) and r.get("failing") and p != "run")
+
+    def save(self):
+        self.h["run"] = {"last": self.now, "failing": self.failing()}
+        try:
+            _save(self.path, self.h)
+        except OSError as e:
+            log.error("cannot save health.json: %s", e)
+
+
+def step(health, part, fn, *args):
+    """Run one part of the run; record it as working or failing. A failure in
+    one part (even an unexpected one, like odd API data) never stops the rest."""
+    try:
+        result = fn(*args)
+    except Fail as e:
+        health.fail(part, e)
+        return None
+    except Exception as e:   # a bug or an answer nobody expected: log it in full
+        log.exception("%s: unexpected error", part)
+        health.fail(part, f"internal error: {type(e).__name__}: {e}")
+        return None
+    health.ok(part)
+    return result
+
+
+def _age(ts):
+    m = int((time.time() - ts) // 60)
+    return f"{m} min ago" if m < 120 else f"{m // 60} h ago" if m < 2880 else f"{m // 1440} days ago"
+
+
+def health_report():
+    """--health: is the whole pipeline working? Prints a report (no secrets)
+    and returns 0 (all fine), 1 (warnings) or 2 (something is broken)."""
+    problems, warnings, lines = [], [], []
+    h = _load(os.path.join(_data_dir(), "health.json"), {})
+    run = h.get("run") if isinstance(h, dict) else None
+    if not run:
+        problems.append("no run has finished yet (is the cron job installed?)")
+    else:
+        lines.append(f"last run: {_age(run['last'])}")
+        if time.time() - run["last"] > 3 * STEP:
+            problems.append(f"the last run was {_age(run['last'])}; the cron job may not be running")
+    for part, rec in sorted((h or {}).items()):
+        if part == "run" or not isinstance(rec, dict):
+            continue
+        if rec.get("failing"):
+            problems.append(f"{part}: failing since {_age(rec.get('since', rec.get('last_fail', 0)))}: "
+                            f"{rec.get('error')}")
+        else:
+            lines.append(f"{part}: ok ({_age(rec['last_ok'])})" if rec.get("last_ok") else f"{part}: ok")
+    checks = [(RRD_FILE, 3 * STEP), (INTERNET_RRD_FILE, 3 * STEP), (POE_RRD_FILE, 3 * STEP),
+              (FLOWS_RRD_FILE, 4 * STEP), (APPS_RRD_FILE, 5 * STEP), (_usage_rrd(), 3 * 3600)]
+    for path, limit in checks:
+        try:
+            last = rrd_last(path)
+        except Fail as e:
+            problems.append(str(e))
+            continue
+        if last is None:
+            warnings.append(f"{os.path.basename(path)} does not exist yet")
+        elif time.time() - last > limit:
+            problems.append(f"{os.path.basename(path)} was last updated {_age(last)}")
+    png = os.path.join(WEB_DIR, "bandwidth-day.png")
+    if not os.path.exists(png):
+        warnings.append("no graphs drawn yet")
+    elif time.time() - os.path.getmtime(png) > 3 * STEP:
+        problems.append(f"graphs were last drawn {_age(os.path.getmtime(png))}")
+    for path, what in ((API_KEY_FILE, "the API key"), (CONFIG_FILE, "the settings"),
+                       (DIRIGERA_TOKEN_FILE, "the DIRIGERA token")):
+        try:
+            mode = os.stat(path).st_mode
+        except OSError:
+            if path == API_KEY_FILE:
+                problems.append(f"{what} ({path}) cannot be read")
+            continue
+        if mode & 0o004:
+            warnings.append(f"{what} ({path}) is readable by every user; run: chmod o-r {path}")
+        if mode & 0o002:
+            problems.append(f"{what} ({path}) can be changed by every user; run: chmod o-w {path}")
+    for line in lines:
+        print("  " + line)
+    for w in warnings:
+        print("  WARNING: " + w)
+    for p in problems:
+        print("  PROBLEM: " + p)
+    print("unifi-rrd health: " + ("broken" if problems else "warnings" if warnings else "OK"))
+    return 2 if problems else 1 if warnings else 0
 
 
 # ------------------------------------------------------------------ main --
@@ -2631,8 +3059,75 @@ CONFIG_KEYS = {
 }
 
 
+HOST_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$|^\[?[0-9A-Fa-f:.]+\]?$")
+NAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
+INT_RANGES = {"GRAPH_WIDTH": (200, 4000), "GRAPH_HEIGHT": (80, 2000), "POE_BUDGET": (0, 100000),
+              "INTERNET_DOWN_MBIT": (0, 1000000), "INTERNET_UP_MBIT": (0, 1000000), "SERVER_PAGE": (0, 1)}
+PATH_KEYS = ("API_KEY_FILE", "RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE",
+             "APPS_RRD_FILE", "USAGE_RRD_FILE", "WEB_DIR", "DIRIGERA_TOKEN_FILE")
+
+
+def check_setting(key, val):
+    """The problem with one setting's value, or None if it is fine."""
+    if key in INT_RANGES:
+        if val is None and key == "POE_BUDGET":
+            return None
+        lo, hi = INT_RANGES[key]
+        if not isinstance(val, int) or isinstance(val, bool) or not lo <= val <= hi:
+            return f"{key} must be a whole number from {lo} to {hi}"
+        return None
+    if not isinstance(val, str) or any(ord(c) < 32 for c in val):
+        return f"{key} contains control characters"
+    if key == "CONSOLE":
+        u = urllib.parse.urlsplit(val)
+        try:
+            port = u.port
+        except ValueError:
+            port = -1
+        if u.scheme != "https" or not u.hostname or not HOST_RE.match(u.hostname) or port == -1 \
+                or u.path not in ("", "/") or u.query or u.username:
+            return "CONSOLE must look like https://192.168.1.1 (https, an address, maybe a port)"
+    elif key in ("FINGERPRINT", "DIRIGERA_FINGERPRINT"):
+        if val and val.lower() != "system" and len(_norm_fp(val)) != 64:
+            return f"{key} must be a SHA-256 fingerprint (64 hex digits), or empty"
+        if key == "FINGERPRINT" and re.sub(r"[0-9A-Fa-f:\s]", "", val) and val.lower() != "system":
+            return f"{key} may only contain hex digits and colons"
+    elif key in PATH_KEYS:
+        if val and (not val.startswith("/") or "\x00" in val or "/../" in val + "/"):
+            return f"{key} must be an absolute path"
+        if not val and key not in ("USAGE_RRD_FILE",):
+            return f"{key} must not be empty"
+    elif key == "TITLE":
+        if not val.strip() or len(val) > 80:
+            return "TITLE must be 1 to 80 characters"
+    elif key == "PING_TARGET":
+        if val and (val.startswith("-") or not HOST_RE.match(val)):
+            return "PING_TARGET must be a host name or an IP address"
+    elif key == "SERVER_INTERFACES":
+        if any(not NAME_RE.match(x) for x in val.split()):
+            return "SERVER_INTERFACES must be interface names separated by spaces"
+    elif key == "SERVER_DISKS":
+        if any(not x.startswith("/") for x in val.split()):
+            return "SERVER_DISKS must be mount points (absolute paths) separated by spaces"
+    elif key == "DASHBOARD_DATA":
+        if val and val.lower() not in ("off", "none", "0") and not val.startswith("/"):
+            return "DASHBOARD_DATA must be an absolute path, or off"
+    elif key == "DIRIGERA_HUB":
+        h = re.sub(r"^https?://", "", val).rstrip("/")
+        hostpart = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+        if val and not HOST_RE.match(hostpart):
+            return "DIRIGERA_HUB must be the hub's address, like 192.168.1.50"
+    return None
+
+
+def validate_config():
+    problems = [p for p in (check_setting(k, globals().get(k)) for k in CONFIG_KEYS) if p]
+    if problems:
+        raise Fail(f"{CONFIG_FILE}: " + "; ".join(problems))
+
+
 def load_config():
-    """Read KEY = value lines from CONFIG_FILE, if it exists."""
+    """Read KEY = value lines from CONFIG_FILE, if it exists, and check them."""
     try:
         fh = open(CONFIG_FILE)
     except FileNotFoundError:
@@ -2653,10 +3148,11 @@ def load_config():
                     globals()[key] = None
                     continue
                 try:
-                    val = int(val)
+                    val = int(val, 10)
                 except ValueError:
                     raise Fail(f"{CONFIG_FILE} line {n}: {key} must be a number")
             globals()[key] = val
+    validate_config()
 
 
 def print_summary(v):
@@ -2687,7 +3183,7 @@ def print_summary(v):
     if v.get("data_usage_note"):
         print("    history: " + v["data_usage_note"])
     if SERVER_PAGE:
-        sv = collect_server()
+        sv = collect_server(commit=False)
         used, total = sv["mem"]
         rec = sv.get("record") or {}
         print(f"  server {sv['host']}: up {fmt_uptime(sv['uptime'])} "
@@ -2727,6 +3223,10 @@ def main():
     g.add_argument("--test", action="store_true", help="fetch and print the values, write nothing")
     g.add_argument("--check", action="store_true", help="like --test, as a short summary (used by the installers)")
     g.add_argument("--graphs", action="store_true", help="redraw all graphs and pages now, no fetch")
+    g.add_argument("--health", action="store_true",
+                   help="check that collecting, storing and drawing all work (exit 0 ok, 1 warnings, 2 broken)")
+    g.add_argument("--validate", nargs=2, metavar=("SETTING", "VALUE"),
+                   help="check one setting's value (used by the installers)")
     g.add_argument("--fingerprint", metavar="URL", help="print the console's certificate fingerprint")
     g.add_argument("--pair-dirigera", metavar="HUB",
                    help="pair with an IKEA DIRIGERA hub (press its button when asked)")
@@ -2737,7 +3237,22 @@ def main():
         if a.fingerprint:
             print_fingerprint(a.fingerprint)
             return 0
+        if a.validate:
+            key, val = a.validate
+            if key not in CONFIG_KEYS:
+                raise Fail(f"unknown setting {key}")
+            if CONFIG_KEYS[key] is int:
+                try:
+                    val = int(val, 10)
+                except ValueError:
+                    raise Fail(f"{key} must be a whole number")
+            problem = check_setting(key, val)
+            if problem:
+                raise Fail(problem)
+            return 0
         load_config()
+        if a.health:
+            return health_report()
         if a.pair_dirigera:
             pair_dirigera(a.pair_dirigera)
             return 0
@@ -2745,13 +3260,14 @@ def main():
             key = read_key()
             v = collect(key)
             try:
-                c = collect_flows(key, commit=False)
+                end = int(time.time()) - FLOW_DELAY
+                c = collect_flows(key, window=(end - STEP, end))
                 v["flows_last_5min"] = {r: c[r] for r in FLOW_RISKS + ("total",)}
             except Fail as e:
                 v["flows_last_5min"] = None
                 print("warning: " + str(e), file=sys.stderr)
             try:
-                b = collect_apps(key, commit=False)
+                b = collect_apps(key, apps_buckets(newest_only=True))
                 v["apps_last_5min_mb"] = ({g: round(n / 1e6, 1) for g, n in b[-1][1].items()}
                                           if b else None)
             except Fail as e:
@@ -2776,6 +3292,10 @@ def main():
                 print("warning: no gateway with WAN counters found", file=sys.stderr)
             return 0
 
+        if os.geteuid() == 0 and not os.environ.get("UNIFI_RRD_ALLOW_ROOT"):
+            raise Fail("do not run this as root (files would become root's and the cron job could "
+                       "no longer write them); run it as the service user, e.g. "
+                       "sudo -u unifi-rrd unifi-rrd.py" + (" --graphs" if a.graphs else ""))
         if not shutil.which("rrdtool"):
             raise Fail("rrdtool is not installed (apt install rrdtool)")
         os.makedirs(os.path.dirname(RRD_FILE), exist_ok=True)
@@ -2785,76 +3305,77 @@ def main():
         except BlockingIOError:
             print("unifi-rrd: another run is still busy; skipping", file=sys.stderr)
             return 0
-
-        if not os.path.exists(RRD_FILE):
-            create_rrd()
-        if not os.path.exists(POE_RRD_FILE):
-            create_poe_rrd()
-        if not os.path.exists(FLOWS_RRD_FILE):
-            create_flows_rrd()
-        if not os.path.exists(INTERNET_RRD_FILE):
-            create_internet_rrd()
-        if not os.path.exists(APPS_RRD_FILE):
-            create_apps_rrd()
-
-        problems = []
-        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        status = f"Updated {stamp}" if not a.graphs else f"Graphs redrawn {stamp}"
-        if not a.graphs:
-            v = None
-            flows = None
-            try:
-                v = collect(read_key())
-                update_rrd(v)
-                update_internet_rrd(v)
-                save_status(v)
-                if not v["gateways"]:
-                    problems.append("no gateway with WAN counters found")
-                up = fmt_uptime(v["uptime"])
-                if up:
-                    status += f" · gateway up {up}"
-            except Fail as e:
-                problems.append(str(e))
-                status = f"Last poll failed at {stamp}: {e}"
-            try:
-                flows = collect_flows(read_key())
-                update_flows_rrd(flows)
-            except Fail as e:
-                problems.append(str(e))
-            try:
-                if v is not None:
-                    update_usage(read_key(), v)
-            except Fail as e:
-                problems.append(f"data usage: {e}")
-            try:
-                update_apps_rrd(collect_apps(read_key()))
-            except Fail as e:
-                problems.append(str(e))
-            if v is not None:
-                save_network_now(v, flows)
-            if SERVER_PAGE:
-                try:
-                    update_server_rrds(collect_server())
-                except (Fail, OSError) as e:
-                    problems.append(f"server page: {e}")
-                try:
-                    update_machine_rrds(collect_machines())
-                except (Fail, OSError) as e:
-                    problems.append(f"Dashboard machines: {e}")
-            if DIRIGERA_HUB.strip():
-                try:
-                    update_ikea_rrds(collect_ikea())
-                except Fail as e:
-                    problems.append(str(e))
-
-        problems += draw_due(force=a.graphs)
-        write_pages(status)
-        for p in problems:
-            print("unifi-rrd: " + p, file=sys.stderr)
-        return 1 if problems else 0
+        setup_logging()
+        health = Health()
+        return run(a.graphs, health)
     except Fail as e:
         print("unifi-rrd: " + str(e), file=sys.stderr)
         return 1
+
+
+def create_missing_rrds():
+    for path, create in ((RRD_FILE, create_rrd), (POE_RRD_FILE, create_poe_rrd),
+                         (FLOWS_RRD_FILE, create_flows_rrd), (INTERNET_RRD_FILE, create_internet_rrd),
+                         (APPS_RRD_FILE, create_apps_rrd)):
+        if not os.path.exists(path):
+            create()
+            log.info("created %s", os.path.basename(path))
+
+
+def run(graphs_only, health):
+    """One run: collect and store every part, then draw and write the pages."""
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    status = f"Updated {stamp}" if not graphs_only else f"Graphs redrawn {stamp}"
+    step(health, "create RRDs", create_missing_rrds)
+    if not graphs_only:
+        key = step(health, "API key", read_key)
+        v = step(health, "UniFi", collect, key) if key else None
+        flows = None
+        if v is not None:
+            step(health, "router.rrd", update_rrd, v)
+            step(health, "PoE", update_poe_rrd, v)
+            step(health, "access points", update_ap_rrd, v)
+            step(health, "internet", update_internet_rrd, v)
+            step(health, "status box", save_status, v)
+            if not v["gateways"]:
+                health.fail("WAN counters", "no gateway with WAN counters found")
+            else:
+                health.ok("WAN counters")
+            up = fmt_uptime(v["uptime"])
+            if up:
+                status += f" · gateway up {up}"
+        else:
+            # The public page says only that it failed; the details are in the log.
+            status = f"Last poll failed at {stamp}"
+        if key:
+            def flows_part():
+                c = collect_flows(key)
+                update_flows_rrd(c)
+                return c
+            flows = step(health, "flows", flows_part)
+            step(health, "top apps", lambda: update_apps_rrd(collect_apps(key, apps_buckets())))
+            if v is not None:
+                step(health, "data usage", update_usage, key, v)
+                step(health, "overview", save_network_now, v, flows)
+        if SERVER_PAGE:
+            step(health, "server", lambda: update_server_rrds(collect_server()))
+            if _dashboard_dir():
+                step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))
+        if DIRIGERA_HUB.strip():
+            step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
+
+    def graphs_part():
+        errors = draw_due(graphs_only)
+        for e in errors:
+            log.error("graph: %s", e)
+        if errors:
+            raise Fail(f"{len(errors)} graph(s) failed; first: {errors[0]}")
+    step(health, "graphs", graphs_part)
+    step(health, "pages", write_pages, status)
+    health.save()
+    for line in health.changes:   # cron mails this; only changes, not every 5 minutes
+        print("unifi-rrd: " + line, file=sys.stderr)
+    return 1 if health.failing() else 0
 
 
 if __name__ == "__main__":
