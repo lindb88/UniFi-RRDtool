@@ -79,6 +79,21 @@ automatically; to choose, set `SERVER_INTERFACES` (e.g. `eth0 wg0`) or
 `SERVER_DISKS` (e.g. `/ /home`) in `/etc/unifi-rrd/unifi-rrd.conf`. Set
 `SERVER_PAGE = 0` to turn the page off.
 
+### Other machines, from the Dashboard
+
+If the [Dashboard](https://github.com/lindb88/Dashboard) project runs on the
+same server, the page becomes **Servers** and also shows every other machine
+its collector polls with `dashagent` (over SSH): a status box with uptime
+(and the longest), CPU and load, memory and disk, and graphs for uptime,
+CPU, memory, disk space and network traffic. The script only reads the
+Dashboard's files (`/var/www/dashboard/data/index.json` and
+`servers/<id>.json`); nothing new runs on the other machines. This machine
+is not shown twice, and a machine whose file is more than 10 minutes old is
+shown as offline. Temperatures are only shown for this machine (dashagent
+doesn't report them), and other machines' CPU and network are the
+Dashboard's 30-second readings, taken every 5 minutes. Set `DASHBOARD_DATA`
+to another folder, or to `off`.
+
 ## IKEA DIRIGERA (optional)
 
 If you have an IKEA DIRIGERA hub, the dashboard can also show your IKEA

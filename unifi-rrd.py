@@ -61,6 +61,11 @@ SERVER_PAGE = 1
 SERVER_INTERFACES = ""
 SERVER_DISKS = ""
 
+# Other machines from the Dashboard project's data folder (its collector
+# already polls them with dashagent). Empty = /var/www/dashboard/data if it
+# exists; "off" = don't show other machines.
+DASHBOARD_DATA = ""
+
 # Latency is measured by pinging this address from this server every run.
 # Empty = use UniFi's own figure (a long average, so it hardly moves).
 PING_TARGET = "1.1.1.1"
@@ -1022,12 +1027,23 @@ SERVER_GRAPHS = [("server-uptime", "Uptime"), ("server-cpu", "CPU"), ("server-me
                  ("server-net", "Network traffic"), ("server-temp", "Temperature")]
 
 
-def server_graph_defs(name):
+def _graph_source(name):
+    """(kind, rrd path, {data source: label}, uptime record) for a server
+    graph ("server-cpu", this machine) or a Dashboard machine's ("m-vps1-cpu")."""
+    kind = name.rsplit("-", 1)[1]
     path = _server_file(name + ".rrd")
+    if name.startswith("server-"):
+        return (kind, path, _load(_server_file("server-names.json"), {}),
+                (_load(_server_file("server-status.json"), {}) or {}).get("record") or {})
+    mid = name[2:].rsplit("-", 1)[0]
+    status = _load(_server_file("machines.json"), {}).get("machines", {}).get(mid, {})
+    return kind, path, _load(_server_file(f"m-{mid}-names.json"), {}), status.get("record") or {}
+
+
+def server_graph_defs(name):
+    kind, path, names, rec = _graph_source(name)
     q = path.replace(":", "\\:")
-    names = _load(_server_file("server-names.json"), {})
-    if name == "server-uptime":
-        rec = (_load(_server_file("server-status.json"), {}) or {}).get("record") or {}
+    if kind == "uptime":
         d = [f"DEF:u={q}:uptime:AVERAGE", f"DEF:um={q}:uptime:MAX",
              "CDEF:days=u,86400,/", "CDEF:daysm=um,86400,/",
              "VDEF:dl=days,LAST", "VDEF:dp=daysm,MAXIMUM",
@@ -1042,14 +1058,14 @@ def server_graph_defs(name):
             d.append(f"COMMENT:Longest ever recorded\\:        {rec['seconds'] / 86400:8.1f} days "
                      f"(from {boot}, {end})\\n")
         return ["--vertical-label", "days", "--lower-limit", "0", "--units-exponent", "0"], d
-    if name == "server-cpu":
+    if kind == "cpu":
         return ["--vertical-label", "percent", "--lower-limit", "0", "--upper-limit", "100", "--rigid"], [
             f"DEF:c={q}:cpu:AVERAGE", f"DEF:cm={q}:cpu:MAX",
             "VDEF:cl=c,LAST", "VDEF:ca=c,AVERAGE", "VDEF:cp=cm,MAXIMUM",
             "COMMENT:          Current   Average      Peak\\n",
             f"AREA:c{GREEN}80:CPU   ",
             "GPRINT:cl:%7.1lf%%", "GPRINT:ca:%7.1lf%%", "GPRINT:cp:%7.1lf%%\\n"]
-    if name == "server-mem":
+    if kind == "mem":
         return ["--vertical-label", "bytes", "--base", "1024", "--lower-limit", "0"], [
             f"DEF:u={q}:used:AVERAGE", f"DEF:um={q}:used:MAX", f"DEF:t={q}:total:AVERAGE",
             "CDEF:pct=u,t,/,100,*",
@@ -1061,7 +1077,7 @@ def server_graph_defs(name):
             "GPRINT:pl:   (%.1lf%% now)\\n",
             f"LINE1.5:t{GREY}:Total ", "GPRINT:tl:%7.1lf %sB\\n"]
     sources = _rrd_ds(path)
-    if name == "server-disk":
+    if kind == "disk":
         d = ["COMMENT:                          Used now   Average\\n"]
         for i, ds in enumerate(sources):
             label = names.get(ds, ds).replace(":", " ")[:24]
@@ -1070,7 +1086,7 @@ def server_graph_defs(name):
                   f"GPRINT:{ds}l:%7.1lf%%", f"GPRINT:{ds}a:%7.1lf%%\\n"]
         return ["--vertical-label", "percent used", "--lower-limit", "0",
                 "--upper-limit", "100", "--rigid"], d
-    if name == "server-net":
+    if kind == "net":
         d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
         ifaces = []
         for ds in sources:
@@ -1092,7 +1108,7 @@ def server_graph_defs(name):
                       f"GPRINT:{ds}l:%7.2lf %sb/s", f"GPRINT:{ds}a:%7.2lf %sb/s",
                       f"GPRINT:{ds}p:%7.2lf %sb/s", f"GPRINT:{ds}t:%8.2lf GB\\n"]
         return ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"], d
-    if name == "server-temp":
+    if kind == "temp":
         d = ["COMMENT:                          Current   Average       Max\\n"]
         for i, ds in enumerate(sources):
             label = names.get(ds, ds).replace(":", " ")[:24]
@@ -1102,6 +1118,140 @@ def server_graph_defs(name):
                   f"GPRINT:{ds}l:%6.1lf °C", f"GPRINT:{ds}a:%6.1lf °C", f"GPRINT:{ds}p:%6.1lf °C\\n"]
         return ["--vertical-label", "°C", "--units-exponent", "0"], d
     raise ValueError(name)
+
+
+# ------------------------------------------------- Dashboard machines --
+# Other machines, read from the Dashboard project's data files
+# (lindb88/Dashboard): its collector polls every server with dashagent and
+# writes data/index.json and data/servers/<id>.json. Nothing new runs on
+# the other machines; this only reads those files on this server.
+
+DASHBOARD_DIRS = ["/var/www/dashboard/data"]
+MACHINE_GRAPHS = [("uptime", "Uptime"), ("cpu", "CPU"), ("mem", "Memory"),
+                  ("disk", "Disk space"), ("net", "Network traffic")]
+
+
+def _dashboard_dir():
+    if DASHBOARD_DATA.strip().lower() in ("off", "none", "0"):
+        return None
+    for d in ([DASHBOARD_DATA] if DASHBOARD_DATA.strip() else DASHBOARD_DIRS):
+        if os.path.exists(os.path.join(d, "index.json")):
+            return d
+    return None
+
+
+def collect_machines():
+    """{id: machine} for every server module of the Dashboard, except this
+    machine itself (it has its own, fuller graphs)."""
+    base = _dashboard_dir()
+    if not base:
+        return {}
+    index = _load(os.path.join(base, "index.json"), {})
+    me = socket.gethostname().split(".")[0].lower()
+    out = {}
+    for mod in index.get("modules") or []:
+        f = str(mod.get("file") or "")
+        if mod.get("type") != "server" or ".." in f or not f.endswith(".json"):
+            continue
+        mid = re.sub(r"[^A-Za-z0-9_-]", "", str(mod.get("id") or ""))
+        path = os.path.join(base, f)
+        data = _load(path, None)
+        if not mid or not isinstance(data, dict):
+            continue
+        host = str(data.get("hostname") or "").split(".")[0].lower()
+        if host == me:
+            continue
+        try:
+            age = time.time() - os.path.getmtime(path)
+        except OSError:
+            age = None
+        mem = data.get("memory") or {}
+        out[mid] = {
+            "title": str(mod.get("title") or mid), "host": data.get("hostname"),
+            "os": (data.get("os") or {}).get("name"),
+            "online": age is not None and age < 10 * 60,
+            "uptime": num(data.get("uptime_seconds")),
+            "cpu": num((data.get("cpu") or {}).get("usage_percent")),
+            "load": (data.get("load") or [None])[0],
+            "mem": [num(mem.get("used_bytes")), num(mem.get("total_bytes"))],
+            "disks": {str(d.get("mount")): [num(d.get("used_bytes")), num(d.get("total_bytes"))]
+                      for d in data.get("disks") or [] if isinstance(d, dict) and d.get("mount")},
+            "net": {str(n.get("interface")): [num(n.get("rx_bytes_per_second")),
+                                               num(n.get("tx_bytes_per_second"))]
+                    for n in data.get("network") or [] if isinstance(n, dict) and n.get("interface")},
+        }
+    return out
+
+
+def update_machine_rrds(machines):
+    saved = _load(_server_file("machines.json"), {}).get("machines", {})
+    now = time.time()
+    for mid, m in machines.items():
+        rec = (saved.get(mid) or {}).get("record") or {}
+        if m["online"]:
+            f = lambda kind: _server_file(f"m-{mid}-{kind}.rrd")
+            if m["uptime"] is not None:
+                update_dynamic_rrd(f("uptime"), {"uptime": m["uptime"]})
+                if m["uptime"] >= rec.get("seconds", 0):
+                    rec = {"seconds": m["uptime"], "boot": now - m["uptime"], "until": now}
+            if m["cpu"] is not None:
+                update_dynamic_rrd(f("cpu"), {"cpu": m["cpu"]}, "0:100")
+            if m["mem"][1]:
+                update_dynamic_rrd(f("mem"), {"used": m["mem"][0], "total": m["mem"][1]})
+            names = {}
+            disks = {}
+            for mnt, (u, size) in m["disks"].items():
+                ds = _sds("d", mnt)
+                disks[ds] = 100.0 * u / size if u is not None and size else None
+                names[ds] = mnt
+            update_dynamic_rrd(f("disk"), disks, "0:100")
+            net = {}
+            for ifc, (rx, tx) in m["net"].items():   # bytes per second, from the Dashboard
+                net[_sds("r", ifc)], net[_sds("t", ifc)] = rx, tx
+                names[_sds("r", ifc)] = names[_sds("t", ifc)] = ifc
+            update_dynamic_rrd(f("net"), net)
+            _merge_names(_server_file(f"m-{mid}-names.json"), names)
+        m["record"] = rec
+        m["time"] = int(now)
+    _save(_server_file("machines.json"), {"machines": machines, "order": list(machines)})
+
+
+def machine_html(mid, m):
+    used, total = m.get("mem") or (None, None)
+    root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
+    rec = m.get("record") or {}
+    if not m.get("online"):
+        tiles = [("Status", "Offline", "no fresh data from the Dashboard")]
+    else:
+        tiles = [("Uptime", fmt_uptime(m.get("uptime")) or "?",
+                  f"longest {fmt_uptime(rec['seconds'])}" if rec.get("seconds") else ""),
+                 ("CPU", f"{m['cpu']:.0f}%" if m.get("cpu") is not None else "?",
+                  f"load {m['load']:.2f}" if isinstance(m.get("load"), (int, float)) else ""),
+                 ("Memory", f"{used / total * 100:.0f}%" if used and total else "?",
+                  f"{used / 1e9:.1f} of {total / 1e9:.1f} GB" if used and total else ""),
+                 ("Disk", f"{root[0] / root[1] * 100:.0f}%" if root and root[0] is not None and root[1] else "?",
+                  f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[0] is not None and root[1] else "")]
+    sub = " · ".join(x for x in (m.get("host"), m.get("os")) if x)
+    return (f'<h2 class="machine" id="m-{mid}">{html.escape(m.get("title") or mid)}'
+            f'{f" <small>{html.escape(sub)}</small>" if sub else ""}</h2>'
+            f'<section class="status" style="grid-template-columns: repeat({len(tiles)}, 1fr)">' + "".join(
+                f'<div><b>{html.escape(str(val))}</b><span>{html.escape(name)}</span>'
+                f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>")
+
+
+def machine_graphs():
+    """[(graph name, label)] per Dashboard machine, with an HTML heading first."""
+    saved = _load(_server_file("machines.json"), {})
+    out = []
+    for mid in saved.get("order") or []:
+        m = (saved.get("machines") or {}).get(mid)
+        if not m:
+            continue
+        out.append(("__html__", machine_html(mid, m)))
+        for kind, label in MACHINE_GRAPHS:
+            if os.path.exists(_server_file(f"m-{mid}-{kind}.rrd")):
+                out.append((f"m-{mid}-{kind}", label))
+    return out
 
 
 # --------------------------------------------------------- IKEA DIRIGERA --
@@ -1367,6 +1517,7 @@ def active_graphs():
               and (g[0] != "usage" or os.path.exists(_usage_rrd()))]
     if SERVER_PAGE:
         graphs += [g for g in SERVER_GRAPHS if os.path.exists(_server_file(g[0] + ".rrd"))]
+        graphs += [g for g in machine_graphs() if g[0] != "__html__"]
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -1682,7 +1833,7 @@ def _usage_defs(q, step):
 
 
 def graph_defs(name, period="day"):
-    if name.startswith("server-"):
+    if name.startswith(("server-", "m-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
@@ -1963,6 +2114,10 @@ def _graph_prefix(name):
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
     if name.startswith("server-"):
         return (_load(_server_file("server-status.json"), {}).get("host") or "Server") + " "
+    if name.startswith("m-"):
+        mid = name[2:].rsplit("-", 1)[0]
+        m = _load(_server_file("machines.json"), {}).get("machines", {}).get(mid, {})
+        return (m.get("title") or mid) + " "
     if name.startswith("ikea-"):
         return "" if "IKEA" in dict(active_graphs()).get(name, "") else "IKEA "
     return f"{TITLE} "
@@ -2037,6 +2192,12 @@ td.c4 { white-space: normal; }
 .nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
 @media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
 .note { color: #6B7280; font-size: 12px; margin: 8px 4px 0; }
+h2.machine { font-size: 20px; margin: 28px 4px 12px; scroll-margin-top: 12px; }
+.jump { margin: 0 4px 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.jump a { background: #fff; color: #111827; text-decoration: none; padding: 4px 10px;
+          border-radius: 999px; font-size: 13px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+h2.machine:first-child { margin-top: 4px; }
+h2.machine small { color: #6B7280; font-weight: 400; font-size: 13px; }
 .on { color: #16A34A; font-weight: 600; }
 .bad { color: #DC2626; font-weight: 600; }
 """
@@ -2138,7 +2299,19 @@ def write_pages(status):
                  [g for g in graphs if not g[0].startswith(("ikea-", "server-"))])]
     if SERVER_PAGE and os.path.exists(_server_file("server-status.json")):
         host = html.escape(_load(_server_file("server-status.json"), {}).get("host") or "Server")
-        sections.append(("server", host, server_html(), [g for g in graphs if g[0].startswith("server-")]))
+        others = machine_graphs()
+        if others:   # this machine first, then the Dashboard's machines
+            saved = _load(_server_file("machines.json"), {})
+            jumps = [f'<a href="#this">{host}</a>'] + [
+                f'<a href="#m-{mid}">{html.escape((saved.get("machines") or {}).get(mid, {}).get("title") or mid)}</a>'
+                for mid in saved.get("order") or []]
+            mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
+                                 f'<h2 class="machine" id="this">{host}</h2>')]
+            sections.append(("server", "Servers", "",
+                             mine + [("__html__", server_html())]
+                             + [g for g in graphs if g[0].startswith("server-")] + others))
+        else:
+            sections.append(("server", host, server_html(), [g for g in graphs if g[0].startswith("server-")]))
     if has_ikea:
         sections.append(("ikea", "IKEA", ikea_html(), [g for g in graphs if g[0].startswith("ikea-")]))
     else:   # IKEA turned off: remove its old pages
@@ -2158,6 +2331,9 @@ def write_pages(status):
                 for p, pl, _, _ in PERIODS)
             parts = []
             for name, label in sec_graphs:
+                if name == "__html__":   # a heading or status box between graphs
+                    parts.append(label)
+                    continue
                 png = f"{name}-{period}.png"
                 try:
                     ver = int(os.path.getmtime(os.path.join(WEB_DIR, png)))
@@ -2204,7 +2380,7 @@ CONFIG_KEYS = {
     "INTERNET_RRD_FILE": str, "APPS_RRD_FILE": str, "USAGE_RRD_FILE": str, "WEB_DIR": str, "TITLE": str,
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
     "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int, "PING_TARGET": str,
-    "SERVER_PAGE": int, "SERVER_INTERFACES": str, "SERVER_DISKS": str,
+    "SERVER_PAGE": int, "SERVER_INTERFACES": str, "SERVER_DISKS": str, "DASHBOARD_DATA": str,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
 }
 
@@ -2274,6 +2450,12 @@ def print_summary(v):
               f"disks {', '.join(sv['disks']) or 'none'}, "
               f"network {', '.join(sv['net']) or 'none'}, "
               f"temperatures {', '.join(f'{k} {t:.0f}°C' for k, t in sv['temps'].items()) or 'none found'}")
+    if SERVER_PAGE:
+        d = _dashboard_dir()
+        ms = collect_machines() if d else {}
+        print("  other machines (Dashboard): " + (
+            ", ".join(f"{m['title']}{'' if m['online'] else ' (offline)'}" for m in ms.values())
+            or "none besides this one" if d else "Dashboard data not found (set DASHBOARD_DATA)"))
     if "ikea" in v:
         k = v["ikea"]
         print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
@@ -2405,6 +2587,10 @@ def main():
                     update_server_rrds(collect_server())
                 except (Fail, OSError) as e:
                     problems.append(f"server page: {e}")
+                try:
+                    update_machine_rrds(collect_machines())
+                except (Fail, OSError) as e:
+                    problems.append(f"Dashboard machines: {e}")
             if DIRIGERA_HUB.strip():
                 try:
                     update_ikea_rrds(collect_ikea())
