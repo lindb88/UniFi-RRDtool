@@ -916,6 +916,29 @@ def _temps():
     return out
 
 
+SENSOR_NAMES = [   # hwmon / sensor driver name (start) -> what it is
+    (("coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu"), "CPU"),
+    (("nouveau", "amdgpu", "radeon", "i915", "xe"), "Graphics card"),
+    (("nvme",), "NVMe drive"),
+    (("drivetemp",), "Disk"),
+    (("acpitz",), "Motherboard"),
+    (("asus", "nct", "it87", "f71", "w83"), "Motherboard sensor"),
+    (("pch_",), "Chipset"),
+    (("iwlwifi", "mt7", "ath"), "Wi-Fi card"),
+]
+
+
+def sensor_name(raw):
+    """'nouveau' -> 'Graphics card', 'nvme 2' -> 'NVMe drive 2', unknown -> as is."""
+    head, _, rest = raw.partition(" ")
+    for starts, name in SENSOR_NAMES:
+        if head.lower().startswith(starts):
+            extra = re.sub(r"^(temp\d+|Package id \d+)$", "", rest).strip()
+            return f"{name} {extra}".strip() if extra and not extra.isdigit() else (
+                f"{name} {rest}" if rest.isdigit() else name)
+    return raw
+
+
 def _sds(prefix, key):
     return prefix + hashlib.sha1(key.encode()).hexdigest()[:10]
 
@@ -956,7 +979,7 @@ def update_server_rrds(sv):
     temps = {}
     for label, v in sv["temps"].items():
         temps[_sds("c", label)] = v
-        names[_sds("c", label)] = label
+        names[_sds("c", label)] = sensor_name(label)
     update_dynamic_rrd(_server_file("server-temp.rrd"), temps, "U:U")
     _merge_names(_server_file("server-names.json"), names)
     _save(_server_file("server-status.json"), {k: sv[k] for k in sv} | {"time": int(time.time())})
@@ -977,7 +1000,7 @@ def server_html():
               f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[1] else "")]
     if temps:
         hot = max(temps.items(), key=lambda kv: kv[1])
-        tiles.append(("Hottest", f"{hot[1]:.0f}°C", hot[0]))
+        tiles.append(("Hottest", f"{hot[1]:.0f}°C", sensor_name(hot[0])))
     cols = len(tiles)
     return (f'<section class="status" style="grid-template-columns: repeat({cols}, 1fr)">' + "".join(
         f'<div><b>{html.escape(str(val))}</b><span>{html.escape(name)}</span>'
@@ -1908,6 +1931,16 @@ def graph_defs(name, period="day"):
     raise ValueError(name)
 
 
+def _graph_prefix(name):
+    """What the graph title starts with: the host for server graphs, nothing for
+    IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
+    if name.startswith("server-"):
+        return (_load(_server_file("server-status.json"), {}).get("host") or "Server") + " "
+    if name.startswith("ikea-"):
+        return "" if "IKEA" in dict(active_graphs()).get(name, "") else "IKEA "
+    return f"{TITLE} "
+
+
 def draw(name, label, period, period_label, seconds):
     out = os.path.join(WEB_DIR, f"{name}-{period}.png")
     tmp = out + ".tmp"
@@ -1915,7 +1948,7 @@ def draw(name, label, period, period_label, seconds):
     rrdtool("graph", tmp, "--imgformat", "PNG",
             "--start", f"end-{seconds}", "--end", "now",
             "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT,
-            "--title", f"{TITLE} {label}, last {period_label.lower()}",
+            "--title", f"{_graph_prefix(name)}{label}, last {period_label.lower()}",
             "--slope-mode", "--border", "0", "--disable-rrdtool-tag",
             "--font", "DEFAULT:8:DejaVu Sans Mono",
             *COLORS, *opts, *defs)
@@ -2125,7 +2158,7 @@ def write_pages(status):
 {top}
 {chr(10).join(parts)}
 </main>
-<footer>{html.escape(status)}</footer>
+<footer>{html.escape(status if sec == "network" else status.split(" · ")[0])}</footer>
 </body>
 </html>
 """
