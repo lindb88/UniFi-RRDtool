@@ -2503,8 +2503,9 @@ def write_pages(status):
     t = html.escape(TITLE)
     graphs = active_graphs()
     has_ikea = bool(DIRIGERA_HUB.strip()) and os.path.exists(os.path.join(_ikea_dir(), "ikea-status.json"))
+    network_names = {n for n, _ in GRAPHS}   # only the network's own graphs
     sections = [("network", "Network", status_html() + usage_html(),
-                 [g for g in graphs if not g[0].startswith(("ikea-", "server-"))])]
+                 [g for g in graphs if g[0] in network_names])]
     if SERVER_PAGE and os.path.exists(_server_file("server-status.json")):
         host = html.escape(_load(_server_file("server-status.json"), {}).get("host") or "Server")
         others = machine_graphs()
