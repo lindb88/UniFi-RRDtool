@@ -385,12 +385,31 @@ fi
 fi   # not on a display machine
 
 if [ "$ROLE" = collector ]; then
-    # The display machine polls the other servers and fetches the prices.
-    if grep -q '^MACHINE\|^ELECTRICITY_ZONE' "$CONF"; then
-        sed 's/^\(MACHINE\|ELECTRICITY_ZONE\)\( *=.*\)$/# \1\2    (on the display machine now)/' "$CONF" > "$CONF.new"
+    # This machine goes on polling the servers (MACHINE lines; it reaches
+    # both the LAN and the internet) and sends them with the rest. The prices
+    # are fetched by the display machine; the display machine shows its own
+    # statistics, so it isn't polled as a machine here.
+    if grep -q '^ELECTRICITY_ZONE' "$CONF"; then
+        sed 's/^\(ELECTRICITY_ZONE *=.*\)$/# \1    (fetched by the display machine now)/' "$CONF" > "$CONF.new"
         cat "$CONF.new" > "$CONF"
         rm -f "$CONF.new"
-        echo "Servers and electricity are polled by the display machine now (commented out here)."
+        echo "Electricity prices are fetched by the display machine now (commented out here)."
+    fi
+    if grep -q '^MACHINE' "$CONF"; then
+        echo "Servers this machine polls and sends:"
+        grep '^MACHINE' "$CONF" | sed 's/^MACHINE *= */  /'
+        while :; do
+            ask "Is one of them the display machine itself? Its id, or none" "none"
+            case $REPLY in none|"") break ;; esac
+            if grep -q "^MACHINE *= *$REPLY " "$CONF"; then
+                sed "s/^\(MACHINE *= *$REPLY .*\)$/# \1    (the display machine shows its own statistics)/" \
+                    "$CONF" > "$CONF.new"
+                cat "$CONF.new" > "$CONF"
+                rm -f "$CONF.new"
+                break
+            fi
+            echo "  no MACHINE line with the id $REPLY"
+        done
     fi
     say "     Sending the data to the display machine"
     OLD_PUSH=$(setting PUSH_TO)
@@ -417,7 +436,7 @@ if [ "$ROLE" = collector ]; then
     fi
 fi
 
-if [ "$ROLE" != collector ]; then
+if [ "$ROLE" != display ]; then
 say "     Other servers and electricity prices (from the Dashboard project)"
 DASHCONF=/etc/dashboard/collector.conf
 DASHSSH=/var/lib/dashboard/.ssh
@@ -462,6 +481,9 @@ elif grep -q '^MACHINE' "$CONF"; then
     echo "Servers: $(grep -c '^MACHINE' "$CONF") in $CONF (add more with agent/deploy-agent.sh)"
 fi
 
+fi   # not on a display machine
+
+if [ "$ROLE" != collector ]; then
 OLD_ZONE=$(setting ELECTRICITY_ZONE)
 if grep -q '^ELECTRICITY_ZONE' "$CONF" && [ "$RECONF" = no ]; then
     echo "Electricity prices: ${OLD_ZONE:-not used} (run with --reconfigure to change)"

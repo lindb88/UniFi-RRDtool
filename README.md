@@ -125,49 +125,54 @@ Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 
 ## A collector at home and the pages on a VPS
 
-The UniFi console, the IKEA hub and Proxmox are only reachable at home, but
-the pages can live on a VPS, at their own address. Then two machines share
-the work:
+The UniFi console, the IKEA hub, Proxmox and the virtual servers at home
+are only reachable at home, but the pages can live on a VPS, at their own
+address. Then two machines share the work:
 
 - **The collector** (at home, e.g. ghost, `ROLE = collector`) reads UniFi,
-  IKEA and Proxmox, and its own CPU, memory, disks and temperatures. After
-  each run it sends its data folder to the VPS with rsync over SSH. It draws
-  no graphs and has no pages.
+  IKEA and Proxmox, its own CPU, memory, disks and temperatures, and polls
+  the other servers with dashagent (`MACHINE` lines): the ones at home over
+  the LAN, and VPSes over the internet. After each run it sends its data
+  folder to the VPS with rsync over SSH. It draws no graphs and has no
+  pages.
 - **The display machine** (the VPS, `ROLE = display`) receives that data,
-  polls the other servers (`MACHINE`) and the electricity prices itself, and
-  draws every graph and page. The collector appears on its Servers page
-  like any other server, with its temperatures.
+  fetches the electricity prices, and draws every graph and page. Its
+  Servers page shows itself, the collector, every server the collector
+  polls, and the Proxmox host.
 
-Nothing at home is reachable from the internet: the collector connects
+Nothing at home is reachable from the internet: the collector only connects
 out. On the VPS, the collector logs in as `unifi-rrd-in`, whose key can only
 run `rrsync` write-only into `/var/lib/unifi-rrd/home` (no shell, no reading,
-no deleting). The VPS never holds the UniFi API key, the IKEA token or the
-Proxmox token. If the VPS doesn't hear from home, `--health` and the page
-footer say since when.
+no deleting). The VPS holds no UniFi API key, IKEA token, Proxmox token or
+SSH key for other servers. If it doesn't hear from home, `--health` and the
+page footer say since when.
 
 Both need Debian 12 or newer (rsync 3.2.4+, for `rrsync`), and the same
 kind of CPU (amd64 on both, say): the collector sends the RRD files as they
 are.
 
-**Setting it up** (from ghost with everything on it, to ghost as collector
-and a VPS showing `status.lindb.net`), as root:
+**Setting it up**, for: VPS1 (Debian) showing `status.lindb.net`, ghost
+(Debian VM on the Proxmox server at home) as the collector, polling VPS2
+(OpenBSD, on the internet) and virtual server 2 (OpenBSD VM at home). As
+root:
 
-1. **DNS:** an A record `status` in the lindb.net zone, pointing at the VPS.
+1. **DNS:** an A record `status` in the lindb.net zone, pointing at VPS1.
    Behind Cloudflare's proxy: *DNS only* (grey cloud) while certbot gets the
    certificate in step 3.
 
-2. **On ghost:** update, and export what the VPS takes over (the servers it
-   polls, the electricity history, the SSH key for VPS 1 and 2):
+2. **On ghost:** update (this also takes over VPS1, VPS2 and the prices from
+   the Dashboard project), and export what VPS1 takes over (the electricity
+   history, and VPS1's own history as a polled server):
 
    ```
    cd /home/thunder/UniFi-RRDtool
    git fetch && git checkout hardening && git pull
    sh install.sh
    unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
-   scp /root/unifi-rrd-export.tar.gz root@VPS:
+   scp /root/unifi-rrd-export.tar.gz root@VPS1:
    ```
 
-3. **On the VPS:**
+3. **On VPS1:**
 
    ```
    git clone -b hardening https://github.com/lindb88/UniFi-RRDtool.git
@@ -176,37 +181,53 @@ and a VPS showing `status.lindb.net`), as root:
    ```
 
    It asks for the web address (`status.lindb.net`) and offers an HTTPS
-   certificate (certbot, renewed by itself). With `--display`, `--import`
-   takes only the VPS's own parts and leaves the API key and tokens out.
+   certificate (certbot, renewed by itself). `--import --display` takes the
+   electricity history, and VPS1's own graphs (found by its host name) as
+   its "this server" graphs; nothing else, and no keys.
 
-4. **On ghost:** switch it to collector:
+4. **On ghost:** make it the collector:
 
    ```
    sh install.sh --collector
    ```
 
-   It asks for the VPS's receiving login (`unifi-rrd-in@status.lindb.net`,
-   with `:port` if SSH isn't on 22), comments out the servers and
-   electricity (the VPS does those now), and prints a line like
+   It asks about Proxmox (once: the address, and a read-only API token;
+   see *Proxmox VE*), for VPS1's receiving login
+   (`unifi-rrd-in@status.lindb.net`, with `:port` if SSH isn't on 22), and
+   which of its servers is VPS1 itself (`vps1`: VPS1 shows its own
+   statistics, so ghost stops polling it). It hands the prices to VPS1 and
+   prints a line like
    `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@ghost'`.
 
-5. **On the VPS:** run that line, in the UniFi-RRDtool folder. Then press
+5. **On VPS1:** run that line, in the UniFi-RRDtool folder. Then press
    Enter on ghost: the installer tests a send, and from then on every run
    sends.
 
-6. **On ghost:** send old links on to the new address, in the Apache site
-   that serves lindb.net, and delete the export on both machines:
+6. **On ghost:** add virtual server 2 (Go builds the agent; `-b doas` on
+   OpenBSD):
+
+   ```
+   apt install golang-go
+   agent/build.sh
+   agent/deploy-agent.sh -b doas -s vs2 -t "Virtual server 2" thunder@VS2-LAN-ADDRESS
+   ```
+
+7. **On ghost:** send old links on to the new address, in the Apache site
+   that serves lindb.net, and delete the export file on both machines:
 
    ```
    Redirect permanent /router/ https://status.lindb.net/
    ```
 
-The pages fill in on the VPS within 5 minutes of the first send. Check
-with `runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on
-the collector it also tries a send (`--dry-run`); on the VPS it shows when
-the last data from home came, and polls the servers and the prices.
+VPS1 no longer needs the agent: `userdel _dashboard` and
+`rm /usr/local/bin/dashagent /etc/dashagent.conf` there close that login.
 
-To change the VPS's address or the collector's target later, run the same
+The pages fill in on VPS1 within 5 minutes of the first send. Check with
+`runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on the
+collector it also tries a send (`--dry-run`); on VPS1 it shows when the
+last data from home came and which servers the collector polls.
+
+To change VPS1's address or the collector's target later, run the same
 command with `--reconfigure` added.
 
 ## Moving to another server (e.g. from Debian to OpenBSD)

@@ -1073,7 +1073,8 @@ class InstallerTests(unittest.TestCase):
                 fh.write("TITLE = Hemma\n")
             src = read(os.path.join(ROOT, "install.sh"))
             helpers = src[src.index("say()  {"):src.index("RECONF=no")]
-            blk = src[src.index('say "     Other servers and electricity'):src.index('fi   # not on a collector')]
+            blk = src[src.index('if [ "$ROLE" != display ]; then\nsay "     Other servers'):src.index('fi   # not on a collector') + len('fi   # not on a collector')]
+            blk = "ROLE=all\n" + blk
             blk = blk.replace("/etc/dashboard/collector.conf", os.path.join(dash, "collector.conf")) \
                      .replace("DASHSSH=/var/lib/dashboard/.ssh", "DASHSSH=" + os.path.join(dash, ".ssh"))
             me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
@@ -1912,10 +1913,9 @@ for root, dirs, files in os.walk(src):
             "cpu": 3.0, "uptime": 5000, "mem": [1e9, 8e9], "disks": {"/": [1e9, 9e9]},
             "net": {"eno1": [1, 2]}, "temps": {"Package id 0": 45.0}, "host": "ghost",
             "record": {"seconds": 9e6}}
-        # its own leftovers from before the move: never sent
-        m._save(os.path.join(self.data, "machines.json"), {"machines": {}})
+        # a leftover from before the move: never sent
         m._save(os.path.join(self.data, "electricity-se1-days.json"), {})
-        os.makedirs(os.path.join(self.data, ".ssh"))
+        os.makedirs(os.path.join(self.data, ".ssh"), exist_ok=True)
         with open(os.path.join(self.data, ".ssh", "id_ed25519"), "w") as fh:
             fh.write("PRIVATE")
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1951,7 +1951,12 @@ for root, dirs, files in os.walk(src):
         sent = set(os.listdir(self.inbox))
         self.assertIn("router.rrd", sent)
         self.assertIn("server-cpu.rrd", sent)                                 # its own stats, for the VPS
-        for never in (".ssh", "health.json", "machines.json", "electricity-se1-days.json", "unifi-rrd.log"):
+        self.m.update_machine_rrds({"obsd": {"title": "OpenBSD VM", "online": True, "uptime": 1,
+                                             "cpu": None, "mem": [None, None], "disks": {}, "net": {}}})
+        time.sleep(1.05)
+        self.collector()
+        self.assertIn("machines.json", os.listdir(self.inbox))                # the servers it polls
+        for never in (".ssh", "health.json", "electricity-se1-days.json", "unifi-rrd.log"):
             self.assertNotIn(never, sent)
 
     def test_failed_send_is_reported(self):
@@ -1983,6 +1988,26 @@ for root, dirs, files in os.walk(src):
         for name in ("h-cpu", "h-net", "h-temp", "h-uptime"):
             self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
 
+    def test_display_shows_the_servers_the_collector_polls_and_the_proxmox_host(self):
+        self.m.update_machine_rrds({"obsd": {"title": "OpenBSD VM", "host": "puffy", "online": True,
+                                             "uptime": 70, "cpu": 4.0, "mem": [1e9, 2e9],
+                                             "disks": {"/": [1e9, 3e9]}, "net": {"vio0": [5, 6]}}})
+        self.m._save(self.m._pve_file("pve-status.json"), {"time": int(time.time()), "storage": [], "guests": [],
+            "nodes": [{"name": "pve", "online": True, "ds": "n1", "cpu": 7.0, "cores": 8,
+                       "mem": [16e9, 64e9], "disk": [10e9, 100e9], "uptime": 99999}]})
+        self.m.update_dynamic_rrd(self.m._pve_rrd("node-cpu"), {"n1": 7.0}, "0:100")
+        self.m.update_dynamic_rrd(self.m._pve_rrd("guests"), {"running": 1, "stopped": 0})
+        self.collector()
+        d = self.display()
+        with contextlib.redirect_stderr(io.StringIO()):
+            d.run(False, d.Health())
+        server = read(os.path.join(d.WEB_DIR, "server.html"))
+        self.assertIn("OpenBSD VM", server)                                    # polled by the collector
+        self.assertIn("pve (Proxmox)", server)
+        self.assertIn("m-obsd-cpu-day.png", server)
+        self.assertIn("pve-node-cpu-day.png", server)
+        self.assertIn("OpenBSD VM", read(os.path.join(d.WEB_DIR, "index.html")))
+
     def test_display_says_when_home_data_is_late(self):
         d = self.display()
         self.assertIn("waiting for the first data", d._home_age_status("12:00"))
@@ -2009,29 +2034,36 @@ for root, dirs, files in os.walk(src):
 @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "import runs as root")
 class DisplayImportTests(MoveTests):
     def test_display_takes_only_its_own_parts(self):
+        me = socket.gethostname().split(".")[0]
         self.m.MACHINES = []
-        self.m._save(os.path.join(self.data, "machines.json"), {"machines": {}, "order": []})
+        # the old server polled this machine ("vps1") and another one
+        self.m.update_machine_rrds({
+            "vps1": {"title": "VPS 1", "host": me, "online": True, "uptime": 50, "cpu": 2.0,
+                     "mem": [1e9, 2e9], "disks": {"/": [1e9, 4e9]}, "net": {"eth0": [10, 20]}},
+            "vps2": {"title": "VPS 2", "host": "reaper", "online": True, "uptime": 60, "cpu": 1.0,
+                     "mem": [1e9, 2e9], "disks": {}, "net": {}}})
         self.m._save(os.path.join(self.data, "electricity-se1-days.json"), {"zone": "SE1", "days": {}})
         self.m.export_all(self.archive)
         new = load_module()
         new.CONFIG_FILE = os.path.join(self.tmp, "etc-vps", "unifi-rrd.conf")
         os.makedirs(os.path.dirname(new.CONFIG_FILE))
         vps = os.path.join(self.tmp, "vps-data")
-        new.import_all(self.archive, vps, display=True)
+        man, _ = new.import_all(self.archive, vps, display=True)
+        self.assertEqual(man["self_id"], "vps1")
         got = sorted(os.listdir(vps))
-        self.assertIn("machines.json", got)
         self.assertIn("electricity-se1-days.json", got)
-        self.assertIn(".ssh", got)                                             # to poll VPS 1 and 2
-        self.assertNotIn("router.rrd", got)                                    # arrives from home
-        self.assertFalse(any(f.startswith(("server-", "m-")) and f.endswith(".rrd") for f in got))
+        for f in ("server-cpu.rrd", "server-net.rrd", "server-uptime.rrd", "server-names.json"):
+            self.assertIn(f, got)                                              # its own history
+        self.assertEqual(set(self.ds_types(os.path.join(vps, "server-net.rrd")).values()), {"DERIVE"})
+        for never in ("router.rrd", "machines.json", ".ssh", "m-vps2-cpu.rrd", "m-vps1-cpu.rrd"):
+            self.assertNotIn(never, got)                                       # from the collector, or not needed
+        self.assertEqual(json.loads(read(os.path.join(vps, "server.state")))["record"]["seconds"], 50)
         conf = read(new.CONFIG_FILE)
-        for gone in ("CONSOLE", "API_KEY_FILE", "SERVER_DISKS = /"):
-            self.assertNotIn(gone + " =" if gone != "SERVER_DISKS = /" else gone, conf.replace("# SERVER_DISKS", ""))
+        for gone in ("CONSOLE =", "API_KEY_FILE =", "MACHINE ="):
+            self.assertNotIn(gone, conf)
         self.assertIn("ROLE = display", conf)
         self.assertIn(f"DATA_DIR = {vps}", conf)
         self.assertIn(f"RRD_FILE = {vps}/home/router.rrd", conf)
-        self.assertIn("MACHINE = vps1", conf)
-        self.assertEqual(read(self.m.API_KEY_FILE), "secret-api-key\n")      # the old one, untouched
         new.load_config()
         self.assertEqual(new._own_dir(), vps)
 
