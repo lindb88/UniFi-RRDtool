@@ -14,7 +14,8 @@ Usage:
   unifi-rrd.py --graphs           redraw every graph and page now, no fetch
   unifi-rrd.py --fingerprint URL  print the console's certificate fingerprint
 
-Needs only python3 and rrdtool (apt install rrdtool).
+Needs only python3 and rrdtool (Debian: apt install rrdtool; OpenBSD:
+pkg_add rrdtool).
 """
 
 # ---------------------------------------------------------------- settings --
@@ -435,7 +436,7 @@ def rrdtool(*args):
         r = subprocess.run(["rrdtool", *map(str, args)], capture_output=True,
                            text=True, timeout=120)
     except FileNotFoundError:
-        raise Fail("rrdtool is not installed (apt install rrdtool)")
+        raise Fail("rrdtool is not installed (Debian: apt install rrdtool, OpenBSD: pkg_add rrdtool)")
     if r.returncode != 0:
         raise Fail(f"rrdtool {args[0]} failed: {(r.stderr or r.stdout).strip()}")
 
@@ -879,7 +880,7 @@ def main():
             return 0
 
         if not shutil.which("rrdtool"):
-            raise Fail("rrdtool is not installed (apt install rrdtool)")
+            raise Fail("rrdtool is not installed (Debian: apt install rrdtool, OpenBSD: pkg_add rrdtool)")
         os.makedirs(os.path.dirname(RRD_FILE), exist_ok=True)
         lock = open(RRD_FILE + ".lock", "w")
         try:
