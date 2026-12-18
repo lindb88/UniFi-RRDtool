@@ -123,6 +123,92 @@ the pages on your LAN, block port 80 from outside in `pf.conf`.
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 `git pull` and running the installer again.
 
+## A collector at home and the pages on a VPS
+
+The UniFi console, the IKEA hub and Proxmox are only reachable at home, but
+the pages can live on a VPS, at their own address. Then two machines share
+the work:
+
+- **The collector** (at home, e.g. ghost, `ROLE = collector`) reads UniFi,
+  IKEA and Proxmox, and its own CPU, memory, disks and temperatures. After
+  each run it sends its data folder to the VPS with rsync over SSH. It draws
+  no graphs and has no pages.
+- **The display machine** (the VPS, `ROLE = display`) receives that data,
+  polls the other servers (`MACHINE`) and the electricity prices itself, and
+  draws every graph and page. The collector appears on its Servers page
+  like any other server, with its temperatures.
+
+Nothing at home is reachable from the internet: the collector connects
+out. On the VPS, the collector logs in as `unifi-rrd-in`, whose key can only
+run `rrsync` write-only into `/var/lib/unifi-rrd/home` (no shell, no reading,
+no deleting). The VPS never holds the UniFi API key, the IKEA token or the
+Proxmox token. If the VPS doesn't hear from home, `--health` and the page
+footer say since when.
+
+Both need Debian 12 or newer (rsync 3.2.4+, for `rrsync`), and the same
+kind of CPU (amd64 on both, say): the collector sends the RRD files as they
+are.
+
+**Setting it up** (from ghost with everything on it, to ghost as collector
+and a VPS showing `status.lindb.net`), as root:
+
+1. **DNS:** an A record `status` in the lindb.net zone, pointing at the VPS.
+   Behind Cloudflare's proxy: *DNS only* (grey cloud) while certbot gets the
+   certificate in step 3.
+
+2. **On ghost:** update, and export what the VPS takes over (the servers it
+   polls, the electricity history, the SSH key for VPS 1 and 2):
+
+   ```
+   cd /home/thunder/UniFi-RRDtool
+   git fetch && git checkout hardening && git pull
+   sh install.sh
+   unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
+   scp /root/unifi-rrd-export.tar.gz root@VPS:
+   ```
+
+3. **On the VPS:**
+
+   ```
+   git clone -b hardening https://github.com/lindb88/UniFi-RRDtool.git
+   cd UniFi-RRDtool
+   sh install.sh --display --import /root/unifi-rrd-export.tar.gz
+   ```
+
+   It asks for the web address (`status.lindb.net`) and offers an HTTPS
+   certificate (certbot, renewed by itself). With `--display`, `--import`
+   takes only the VPS's own parts and leaves the API key and tokens out.
+
+4. **On ghost:** switch it to collector:
+
+   ```
+   sh install.sh --collector
+   ```
+
+   It asks for the VPS's receiving login (`unifi-rrd-in@status.lindb.net`,
+   with `:port` if SSH isn't on 22), comments out the servers and
+   electricity (the VPS does those now), and prints a line like
+   `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@ghost'`.
+
+5. **On the VPS:** run that line, in the UniFi-RRDtool folder. Then press
+   Enter on ghost: the installer tests a send, and from then on every run
+   sends.
+
+6. **On ghost:** send old links on to the new address, in the Apache site
+   that serves lindb.net, and delete the export on both machines:
+
+   ```
+   Redirect permanent /router/ https://status.lindb.net/
+   ```
+
+The pages fill in on the VPS within 5 minutes of the first send. Check
+with `runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on
+the collector it also tries a send (`--dry-run`); on the VPS it shows when
+the last data from home came, and polls the servers and the prices.
+
+To change the VPS's address or the collector's target later, run the same
+command with `--reconfigure` added.
+
 ## Moving to another server (e.g. from Debian to OpenBSD)
 
 Everything moves with its history: graphs, data usage, records, settings,

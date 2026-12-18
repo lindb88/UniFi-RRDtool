@@ -557,6 +557,11 @@ class FlowsTests(Base):
         self.assertEqual(self.m.flows_window(now=self.t0 + 700)[0], w[1])
         self.assertEqual(len(self.rows(self.m.FLOWS_RRD_FILE)), 1)
 
+    def test_new_rrd_waits_instead_of_failing(self):
+        # just created: its last update is "now", later than any window's end
+        self.assertIsNone(self.m.flows_window(now=self.t0 + 30))
+        self.assertIsNotNone(self.m.flows_window(now=self.t0 + self.m.FLOW_DELAY + self.m.STEP))
+
     def test_long_gap_restarts_the_window(self):
         w = self.m.flows_window(now=self.t0 + 5 * 3600)
         self.assertEqual(w[1] - w[0], self.m.STEP)
@@ -1068,7 +1073,7 @@ class InstallerTests(unittest.TestCase):
                 fh.write("TITLE = Hemma\n")
             src = read(os.path.join(ROOT, "install.sh"))
             helpers = src[src.index("say()  {"):src.index("RECONF=no")]
-            blk = src[src.index('say "     Other servers and electricity'):src.index('say "     Internet speed')]
+            blk = src[src.index('say "     Other servers and electricity'):src.index('fi   # not on a collector')]
             blk = blk.replace("/etc/dashboard/collector.conf", os.path.join(dash, "collector.conf")) \
                      .replace("DASHSSH=/var/lib/dashboard/.ssh", "DASHSSH=" + os.path.join(dash, ".ssh"))
             me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
@@ -1118,6 +1123,33 @@ class InstallerTests(unittest.TestCase):
         self.assertIsNone(m.check_setting("SITE_NAME", ""))
         for bad in ("status lindb.net", "https://status.lindb.net", "-a.net", "localhost", 'x.net" {'):
             self.assertIsNotNone(m.check_setting("SITE_NAME", bad), bad)
+
+    def test_allow_collector_limits_the_key_to_writing_one_folder(self):
+        src = read(os.path.join(ROOT, "install.sh"))
+        blk = src[src.index('if [ -n "$ALLOW_KEY" ]; then'):src.index('\nROLE=${ROLE_ARG')]
+        tmp = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(tmp, "rrsync"), "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(os.path.join(tmp, "rrsync"), 0o755)
+            me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+
+            def run(key):
+                script = (f'RECV={me}\nRECV_HOME={tmp}/recv\nHOME_DATA=/var/lib/unifi-rrd/home\n'
+                          'die() { echo "$*"; exit 1; }\n' + blk)
+                env = dict(os.environ, ALLOW_KEY=key, PATH=tmp + os.pathsep + os.environ["PATH"])
+                return subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
+            r = run("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@ghost")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            line = read(os.path.join(tmp, "recv", ".ssh", "authorized_keys"))
+            self.assertEqual(line, f'command="{tmp}/rrsync -wo -no-del /var/lib/unifi-rrd/home",restrict '
+                                   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@ghost\n")
+            self.assertEqual(os.stat(os.path.join(tmp, "recv", ".ssh", "authorized_keys")).st_mode & 0o777, 0o600)
+            for bad in ("not a key", 'ssh-ed25519 AAAA" ,command="sh"', "ssh-ed25519 AAAA\nssh-rsa BBBB"):
+                with self.subTest(bad=bad):
+                    self.assertNotEqual(run(bad).returncode, 0)
+        finally:
+            shutil.rmtree(tmp)
 
     def test_python_syntax(self):
         r = subprocess.run([sys.executable, "-m", "py_compile", SCRIPT], capture_output=True, text=True)
@@ -1826,6 +1858,184 @@ class MoveTests(Base):
                                         "mem": [None, None], "disks": {}, "net": {}}})
         saved = json.loads(read(os.path.join(self.new_data, "machines.json")))
         self.assertEqual(saved["machines"][host]["record"]["seconds"], 9e6)  # the old record still counts
+
+
+# ------------------------------------------- collector and display --
+
+class RoleTests(Base):
+    """ROLE = collector at home, ROLE = display on a VPS."""
+
+    def setUp(self):
+        super().setUp()
+        self.vps = os.path.join(self.tmp, "vps")
+        self.inbox = os.path.join(self.vps, "home")
+        os.makedirs(self.inbox)
+        self.rsync_log = os.path.join(self.tmp, "rsync.log")
+        rsync = os.path.join(self.bin, "rsync")
+        # a fake rsync: records its arguments and copies the source folder
+        # into the inbox the way rrsync -wo would (files only, no deletes)
+        with open(rsync, "w") as fh:
+            fh.write(f"""#!/usr/bin/env python3
+import fnmatch, json, os, shutil, sys
+args = sys.argv[1:]
+with open({self.rsync_log!r}, "a") as fh:
+    fh.write(json.dumps(args) + "\\n")
+if os.environ.get("FAKE_RSYNC_FAIL"):
+    print("ssh: connect to host vps port 22: Connection refused", file=sys.stderr)
+    sys.exit(255)
+if "--dry-run" in args:
+    sys.exit(0)
+ex = [a.split("=", 1)[1] for a in args if a.startswith("--exclude=")]
+src = args[-2].rstrip("/")
+for root, dirs, files in os.walk(src):
+    rel = os.path.relpath(root, src)
+    dirs[:] = [d for d in dirs if not any(fnmatch.fnmatch(d + "/", x) or fnmatch.fnmatch(d, x) for x in ex)]
+    for f in files:
+        if any(fnmatch.fnmatch(f, x) for x in ex):
+            continue
+        os.makedirs(os.path.join({self.inbox!r}, rel), exist_ok=True)
+        shutil.copy(os.path.join(root, f), os.path.join({self.inbox!r}, rel, f))
+""")
+        os.chmod(rsync, 0o755)
+
+    def collector(self):
+        m = self.m
+        m.ROLE, m.PUSH_TO = "collector", "unifi-rrd-in@status.lindb.net:2222"
+        m.read_key = lambda: "key"
+        api = standard_api()
+        api.add("/proxy/network/v2/api/site/default/traffic-flows", lambda p, post: {"total_element_count": 1})
+        api.add("/proxy/network/v2/api/site/default/traffic",
+                {"total_usage_by_app": [{"category": 4, "total_bytes": 100}]})
+        self.use(api)
+        m.SERVER_PAGE = 1
+        m.collect_server = lambda commit=True: {
+            "cpu": 3.0, "uptime": 5000, "mem": [1e9, 8e9], "disks": {"/": [1e9, 9e9]},
+            "net": {"eno1": [1, 2]}, "temps": {"Package id 0": 45.0}, "host": "ghost",
+            "record": {"seconds": 9e6}}
+        # its own leftovers from before the move: never sent
+        m._save(os.path.join(self.data, "machines.json"), {"machines": {}})
+        m._save(os.path.join(self.data, "electricity-se1-days.json"), {})
+        os.makedirs(os.path.join(self.data, ".ssh"))
+        with open(os.path.join(self.data, ".ssh", "id_ed25519"), "w") as fh:
+            fh.write("PRIVATE")
+        with contextlib.redirect_stderr(io.StringIO()):
+            return m.run(False, m.Health())
+
+    def display(self):
+        d = load_module()
+        d.ROLE, d.DATA_DIR = "display", self.vps
+        for k in ("RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE", "APPS_RRD_FILE"):
+            setattr(d, k, os.path.join(self.inbox, os.path.basename(getattr(self.m, k))))
+        d.WEB_DIR = os.path.join(self.tmp, "vps-web")
+        os.makedirs(d.WEB_DIR, exist_ok=True)
+        d.SERVER_PAGE, d.DIRIGERA_HUB, d.PROXMOX_HOST, d.PING_TARGET = 1, "", "", ""
+        d.DASHBOARD_DATA = "off"
+        d.collect_server = lambda commit=True: {
+            "cpu": 1.0, "uptime": 100, "mem": [1e9, 2e9], "disks": {"/": [1e9, 5e9]},
+            "net": {"eth0": [1, 2]}, "temps": {}, "host": "vps3", "record": {}}
+
+        def no_unifi(*a):
+            raise AssertionError("a display machine must not talk to UniFi")
+        d.read_key = d.collect = no_unifi
+        return d
+
+    def test_collector_sends_and_draws_nothing(self):
+        self.assertEqual(self.collector(), 0)
+        args = json.loads(read(self.rsync_log).splitlines()[-1])
+        self.assertEqual(args[-1], "unifi-rrd-in@status.lindb.net:")
+        self.assertIn("--delay-updates", args)
+        e = args[args.index("-e") + 1]
+        self.assertIn("-p 2222", e)
+        self.assertIn("StrictHostKeyChecking=accept-new", e)
+        self.assertEqual([f for f in os.listdir(self.web)], [])                # no graphs, no pages
+        sent = set(os.listdir(self.inbox))
+        self.assertIn("router.rrd", sent)
+        self.assertIn("server-cpu.rrd", sent)                                 # its own stats, for the VPS
+        for never in (".ssh", "health.json", "machines.json", "electricity-se1-days.json", "unifi-rrd.log"):
+            self.assertNotIn(never, sent)
+
+    def test_failed_send_is_reported(self):
+        os.environ["FAKE_RSYNC_FAIL"] = "1"
+        try:
+            self.assertEqual(self.collector(), 1)
+        finally:
+            del os.environ["FAKE_RSYNC_FAIL"]
+        h = json.loads(read(os.path.join(self.data, "health.json")))
+        self.assertIn("Connection refused", h["send to status.lindb.net"]["error"])
+
+    def test_display_draws_everything_from_home_data(self):
+        self.collector()
+        d = self.display()
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = d.run(False, d.Health())
+        self.assertEqual(rc, 0, read(os.path.join(self.vps, "health.json")))
+        pages = os.listdir(d.WEB_DIR)
+        for f in ("index.html", "network.html", "server.html", "bandwidth-day.png", "h-cpu-day.png",
+                  "h-temp-day.png", "server-cpu-day.png"):
+            self.assertIn(f, pages)
+        server = read(os.path.join(d.WEB_DIR, "server.html"))
+        self.assertIn("ghost", server)                                         # the collector, from home
+        self.assertIn("vps3", server)                                          # the VPS itself
+        self.assertTrue(os.path.exists(os.path.join(self.vps, "server-cpu.rrd")))   # its own, not home's
+        self.assertFalse(os.path.exists(os.path.join(self.inbox, "health.json")))   # writes nothing there
+        footer = re.search(r"<footer>(.*?)</footer>", read(os.path.join(d.WEB_DIR, "network.html")), re.S)
+        self.assertIn("Updated", footer.group(1))
+        for name in ("h-cpu", "h-net", "h-temp", "h-uptime"):
+            self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
+
+    def test_display_says_when_home_data_is_late(self):
+        d = self.display()
+        self.assertIn("waiting for the first data", d._home_age_status("12:00"))
+        self.collector()
+        with mock.patch.object(d, "time", Clock(time.time() + 3600)):
+            self.assertIn("home data from", d._home_age_status("13:00"))
+
+    def test_settings(self):
+        c = self.m.check_setting
+        self.assertIsNone(c("ROLE", "display"))
+        self.assertIsNotNone(c("ROLE", "server"))
+        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.lindb.net"))
+        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.lindb.net:2222"))
+        for bad in ("status.lindb.net", "a@b;rm", "-oProxy@x", "a@b:c"):
+            self.assertIsNotNone(c("PUSH_TO", bad), bad)
+        conf = os.path.join(self.tmp, "c.conf")
+        with open(conf, "w") as fh:
+            fh.write("ROLE = collector\n")
+        self.m.CONFIG_FILE = conf
+        with self.assertRaisesRegex(self.m.Fail, "needs PUSH_TO"):
+            self.m.load_config()
+
+
+@unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "import runs as root")
+class DisplayImportTests(MoveTests):
+    def test_display_takes_only_its_own_parts(self):
+        self.m.MACHINES = []
+        self.m._save(os.path.join(self.data, "machines.json"), {"machines": {}, "order": []})
+        self.m._save(os.path.join(self.data, "electricity-se1-days.json"), {"zone": "SE1", "days": {}})
+        self.m.export_all(self.archive)
+        new = load_module()
+        new.CONFIG_FILE = os.path.join(self.tmp, "etc-vps", "unifi-rrd.conf")
+        os.makedirs(os.path.dirname(new.CONFIG_FILE))
+        vps = os.path.join(self.tmp, "vps-data")
+        new.import_all(self.archive, vps, display=True)
+        got = sorted(os.listdir(vps))
+        self.assertIn("machines.json", got)
+        self.assertIn("electricity-se1-days.json", got)
+        self.assertIn(".ssh", got)                                             # to poll VPS 1 and 2
+        self.assertNotIn("router.rrd", got)                                    # arrives from home
+        self.assertFalse(any(f.startswith(("server-", "m-")) and f.endswith(".rrd") for f in got))
+        conf = read(new.CONFIG_FILE)
+        for gone in ("CONSOLE", "API_KEY_FILE", "SERVER_DISKS = /"):
+            self.assertNotIn(gone + " =" if gone != "SERVER_DISKS = /" else gone, conf.replace("# SERVER_DISKS", ""))
+        self.assertIn("ROLE = display", conf)
+        self.assertIn(f"DATA_DIR = {vps}", conf)
+        self.assertIn(f"RRD_FILE = {vps}/home/router.rrd", conf)
+        self.assertIn("MACHINE = vps1", conf)
+        self.assertEqual(read(self.m.API_KEY_FILE), "secret-api-key\n")      # the old one, untouched
+        new.load_config()
+        self.assertEqual(new._own_dir(), vps)
+
+    # the inherited tests run too: a display import must not break a normal one
 
 
 # ------------------------------------------------ graph definitions --

@@ -100,6 +100,25 @@ ELECTRICITY_ZONE = ""
 # http://<this server>/router/.
 SITE_NAME = ""
 
+# Two machines instead of one (see "A collector at home and the pages on a
+# VPS" in the README):
+#   ROLE = all        everything on this machine (the default)
+#   ROLE = collector  at home: reads UniFi, IKEA and Proxmox, and sends its
+#                     data to the display machine (PUSH_TO) after each run;
+#                     no graphs or pages
+#   ROLE = display    e.g. a VPS: receives the collector's data (RRD_FILE and
+#                     the other *_RRD_FILE settings point into the folder it
+#                     arrives in), polls the other servers and the prices
+#                     itself, and draws all graphs and pages
+# DATA_DIR is this machine's own data folder (empty = the folder of
+# RRD_FILE): servers, electricity, the SSH key, health and log.
+# PUSH_TO is the display machine's receiving login, e.g.
+# unifi-rrd-in@status.lindb.net or unifi-rrd-in@status.lindb.net:2222.
+ROLE = "all"
+DATA_DIR = ""
+PUSH_TO = ""
+ROLES = ("all", "collector", "display")
+
 GRAPH_WIDTH = 800
 GRAPH_HEIGHT = 200
 
@@ -121,6 +140,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -132,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.4"
+VERSION = "2.5"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -536,7 +556,12 @@ def flows_window(now=None):
     if last is None:
         st = _load(_flows_state_file(), {})
         last = st.get("to") if isinstance(st.get("to"), int) else None
-    if last is None or last > end:
+    if last is not None and last >= end:
+        # The RRD is already at or past the window's end (just created: its
+        # start is "now", which is after end; or the clock went back). Nothing
+        # can be stored before its last update, so wait until time catches up.
+        return None
+    if last is None:
         start = end - STEP
     elif last < end - FLOW_MAX_WINDOW:
         log.info("flows: %d minutes not stored (no run); counting from %d minutes ago",
@@ -1003,8 +1028,15 @@ def usage_html():
 IS_OPENBSD = sys.platform.startswith("openbsd")
 
 
+def _own_dir():
+    """This machine's own data: servers, electricity, SSH key, health, log.
+    The same as the UniFi data's folder unless DATA_DIR says otherwise (on a
+    display machine, whose UniFi data comes from the collector)."""
+    return DATA_DIR or os.path.dirname(RRD_FILE)
+
+
 def _server_file(name):
-    return os.path.join(os.path.dirname(RRD_FILE), name)
+    return os.path.join(_own_dir(), name)
 
 
 def _run(*cmd):
@@ -1273,10 +1305,36 @@ SERVER_GRAPHS = [("server-uptime", "Uptime"), ("server-cpu", "CPU"), ("server-me
                  ("server-net", "Network traffic"), ("server-temp", "Temperature")]
 
 
+def _home_file(name):
+    """A file the collector at home sent (on a display machine)."""
+    return os.path.join(os.path.dirname(RRD_FILE), name)
+
+
+def home_machine():
+    """On a display machine: the collector at home as a machine, from its own
+    server statistics that it sends with the UniFi data; else None."""
+    if ROLE != "display":
+        return None
+    sv = _load(_home_file("server-status.json"), None)
+    if not isinstance(sv, dict) or not os.path.exists(_home_file("server-uptime.rrd")):
+        return None
+    last = rrd_last(_home_file("server-uptime.rrd")) or 0
+    online = time.time() - last <= 3 * STEP
+    return {"title": sv.get("host") or "Home", "host": sv.get("host"), "os": None, "online": online,
+            "error": None, "uptime": sv.get("uptime"), "cpu": sv.get("cpu"), "load": None,
+            "mem": sv.get("mem") or [None, None], "disks": sv.get("disks") or {}, "net": {},
+            "services": [], "record": sv.get("record") or {}}
+
+
 def _graph_source(name):
     """(kind, rrd path, {data source: label}, uptime record) for a server
-    graph ("server-cpu", this machine) or a Dashboard machine's ("m-vps1-cpu")."""
+    graph ("server-cpu", this machine), a polled machine's ("m-vps1-cpu"), or
+    the collector at home's ("h-cpu", on a display machine)."""
     kind = name.rsplit("-", 1)[1]
+    if name.startswith("h-"):
+        sv = _load(_home_file("server-status.json"), {}) or {}
+        return (kind, _home_file(f"server-{kind}.rrd"), _load(_home_file("server-names.json"), {}),
+                sv.get("record") or {})
     path = _server_file(name + ".rrd")
     if name.startswith("server-"):
         return (kind, path, _load(_server_file("server-names.json"), {}),
@@ -1297,12 +1355,14 @@ def server_graph_defs(name):
              "GPRINT:dl:Now\\:                          %8.1lf days\\n",
              "GPRINT:dp:Longest in this period\\:       %8.1lf days\\n"]
         if rec.get("seconds"):
-            ongoing = time.time() - rec.get("until", 0) < 2 * STEP
-            boot = datetime.datetime.fromtimestamp(rec["boot"]).strftime("%Y-%m-%d")
-            end = "still running" if ongoing else "until " + datetime.datetime.fromtimestamp(
-                rec["until"]).strftime("%Y-%m-%d")
-            d.append(f"COMMENT:Longest ever recorded\\:        {rec['seconds'] / 86400:8.1f} days "
-                     f"(from {boot}, {end})\\n")
+            when = ""
+            if isinstance(rec.get("boot"), (int, float)) and isinstance(rec.get("until"), (int, float)):
+                ongoing = time.time() - rec["until"] < 2 * STEP
+                boot = datetime.datetime.fromtimestamp(rec["boot"]).strftime("%Y-%m-%d")
+                end = "still running" if ongoing else "until " + datetime.datetime.fromtimestamp(
+                    rec["until"]).strftime("%Y-%m-%d")
+                when = f" (from {boot}, {end})"
+            d.append(f"COMMENT:Longest ever recorded\\:        {rec['seconds'] / 86400:8.1f} days{when}\\n")
         return ["--vertical-label", "days", "--lower-limit", "0", "--units-exponent", "0"], d
     if kind == "cpu":
         return ["--vertical-label", "percent", "--lower-limit", "0", "--upper-limit", "100", "--rigid"], [
@@ -1494,7 +1554,7 @@ def _ssh(dest, word=None, timeout=MACHINE_TIMEOUT):
            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
     # The key, known hosts and ssh config live in the data folder's .ssh (the
     # service user's home on Debian; on OpenBSD its home is /var/empty).
-    sshdir = os.path.join(os.path.dirname(RRD_FILE), ".ssh")
+    sshdir = os.path.join(_own_dir(), ".ssh")
     if os.path.exists(os.path.join(sshdir, "id_ed25519")):
         cmd += ["-i", os.path.join(sshdir, "id_ed25519"),
                 "-o", "UserKnownHostsFile=" + os.path.join(sshdir, "known_hosts")]
@@ -1743,6 +1803,9 @@ def _uptime_sources():
     if os.path.exists(path):
         sv = _load(_server_file("server-status.json"), {})
         out.append((sv.get("host") or "This server", path, sv.get("record") or {}))
+    hm = home_machine()
+    if hm:
+        out.append((hm["title"], _home_file("server-uptime.rrd"), hm["record"]))
     saved = _load(_server_file("machines.json"), {})
     for mid in saved.get("order") or []:
         path = _server_file(f"m-{mid}-uptime.rrd")
@@ -1768,9 +1831,15 @@ def all_uptime_defs():
 
 
 def machine_graphs():
-    """[(graph name, label)] per Dashboard machine, with an HTML heading first."""
+    """[(graph name, label)] per machine, with an HTML heading first."""
     saved = _load(_server_file("machines.json"), {})
     out = []
+    hm = home_machine()
+    if hm:   # the collector at home, with the temperatures it measures itself
+        out.append(("__html__", machine_html("home", hm)))
+        for kind, label in MACHINE_GRAPHS + [("temp", "Temperature")]:
+            if os.path.exists(_home_file(f"server-{kind}.rrd")):
+                out.append((f"h-{kind}", label))
     for mid in saved.get("order") or []:
         m = (saved.get("machines") or {}).get(mid)
         if not m:
@@ -2079,6 +2148,14 @@ PVE_GRAPHS = [
     ("pve-disk", "Guest disk I/O", "diskread"),
     ("pve-storage", "Storage", "storage"),
 ]
+
+
+def _shows(section):
+    """Whether this machine shows IKEA or Proxmox: when it polls them, or on
+    a display machine when the collector sends their data."""
+    if section == "ikea":
+        return bool(DIRIGERA_HUB.strip()) or (ROLE == "display" and os.path.exists(_ikea_rrd("on")))
+    return bool(PROXMOX_HOST.strip()) or (ROLE == "display" and os.path.exists(_pve_rrd("guests")))
 
 
 def _pve_rrd(metric):
@@ -2555,7 +2632,7 @@ def _el_midnight(day):
 
 
 def _el_base():
-    return os.path.dirname(RRD_FILE)
+    return _own_dir()
 
 
 def _el_rrd():
@@ -2930,11 +3007,11 @@ def active_graphs():
         graphs += [g for g in machine_graphs() if g[0] != "__html__"]
         if len(_uptime_sources()) > 1:
             graphs.append(("servers-uptime", "Uptime, all servers"))
-    if PROXMOX_HOST.strip():
+    if _shows("proxmox"):
         graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
     if ELECTRICITY_ZONE and os.path.exists(_el_rrd()):
         graphs.append(("electricity", f"Spot price {ELECTRICITY_ZONE}"))
-    if DIRIGERA_HUB.strip():
+    if _shows("ikea"):
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
         for metric, _, title, _, _ in IKEA_METRICS:
@@ -3342,7 +3419,7 @@ def graph_defs(name, period="day"):
         return pve_graph_defs(name, period)
     if name == "servers-uptime":
         return all_uptime_defs()
-    if name.startswith(("server-", "m-")):
+    if name.startswith(("server-", "m-", "h-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
@@ -3631,6 +3708,8 @@ def _graph_prefix(name):
         mid = name[2:].rsplit("-", 1)[0]
         m = _load(_server_file("machines.json"), {}).get("machines", {}).get(mid, {})
         return (m.get("title") or mid) + " "
+    if name.startswith("h-"):
+        return ((home_machine() or {}).get("title") or "Home") + " "
     if name.startswith("ikea-"):
         return "" if "IKEA" in dict(active_graphs()).get(name, "") else "IKEA "
     return f"{TITLE} "
@@ -3789,7 +3868,7 @@ def status_html():
 
 
 def ikea_html():
-    if not DIRIGERA_HUB.strip():
+    if not _shows("ikea"):
         return ""
     try:
         with open(os.path.join(_ikea_dir(), "ikea-status.json")) as fh:
@@ -3930,8 +4009,9 @@ def overview_html(sections):
             rows.append(('<i class="dot ok"></i>' + e(sv.get("host") or "This server"),
                          " · ".join(b for b in bits if b)))
         saved = _load(_server_file("machines.json"), {})
-        for mid in saved.get("order") or []:
-            m = (saved.get("machines") or {}).get(mid) or {}
+        hm = home_machine()
+        for mid in (["home"] if hm else []) + (saved.get("order") or []):
+            m = hm if mid == "home" else (saved.get("machines") or {}).get(mid) or {}
             if not m.get("online"):
                 rows.append(('<i class="dot bad"></i>' + e(m.get("title") or mid),
                              '<span class="bad">Offline</span>'))
@@ -3983,7 +4063,7 @@ def overview_html(sections):
 def write_pages(status):
     t = html.escape(TITLE)
     graphs = active_graphs()
-    has_ikea = bool(DIRIGERA_HUB.strip()) and os.path.exists(os.path.join(_ikea_dir(), "ikea-status.json"))
+    has_ikea = _shows("ikea") and os.path.exists(os.path.join(_ikea_dir(), "ikea-status.json"))
     network_names = {n for n, _ in GRAPHS}   # only the network's own graphs
     sections = [("network", "Network", status_html() + usage_html(),
                  [g for g in graphs if g[0] in network_names])]
@@ -3992,7 +4072,9 @@ def write_pages(status):
         others = machine_graphs()
         if others:   # this machine first, then the Dashboard's machines
             saved = _load(_server_file("machines.json"), {})
-            jumps = [f'<a href="#this">{host}</a>'] + [
+            hm = home_machine()
+            jumps = [f'<a href="#this">{host}</a>'] + (
+                [f'<a href="#m-home">{html.escape(hm["title"])}</a>'] if hm else []) + [
                 f'<a href="#m-{mid}">{html.escape((saved.get("machines") or {}).get(mid, {}).get("title") or mid)}</a>'
                 for mid in saved.get("order") or []]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
@@ -4005,7 +4087,7 @@ def write_pages(status):
                              + [g for g in graphs if g[0].startswith("server-")] + others))
         else:
             sections.append(("server", host, server_html(), [g for g in graphs if g[0].startswith("server-")]))
-    has_pve = bool(PROXMOX_HOST.strip()) and os.path.exists(_pve_file("pve-status.json"))
+    has_pve = _shows("proxmox") and os.path.exists(_pve_file("pve-status.json"))
     if has_pve:
         sections.append(("proxmox", "Proxmox", proxmox_html(), [g for g in graphs if g[0].startswith("pve-")]))
     has_el = bool(ELECTRICITY_ZONE) and os.path.exists(_el_status_file())
@@ -4110,7 +4192,7 @@ def write_pages(status):
 # again, not the same error every 5 minutes.
 
 def _data_dir():
-    return os.path.dirname(RRD_FILE)
+    return _own_dir()
 
 
 def setup_logging():
@@ -4215,7 +4297,7 @@ def health_report():
             lines.append(f"{part}: ok ({_age(rec['last_ok'])})" if rec.get("last_ok") else f"{part}: ok")
     checks = [(RRD_FILE, 3 * STEP), (INTERNET_RRD_FILE, 3 * STEP), (POE_RRD_FILE, 3 * STEP),
               (FLOWS_RRD_FILE, 4 * STEP), (APPS_RRD_FILE, 5 * STEP), (_usage_rrd(), 3 * 3600)]
-    if PROXMOX_HOST.strip():
+    if _shows("proxmox"):
         checks.append((_pve_rrd("guests"), 3 * STEP))
     el = _load(_el_status_file(), {}) if ELECTRICITY_ZONE else {}
     if ELECTRICITY_ZONE and isinstance(el, dict) and el.get("behind_days") == 0:
@@ -4229,9 +4311,12 @@ def health_report():
         if last is None:
             warnings.append(f"{os.path.basename(path)} does not exist yet")
         elif time.time() - last > limit:
-            problems.append(f"{os.path.basename(path)} was last updated {_age(last)}")
+            problems.append(f"{os.path.basename(path)} was last updated {_age(last)}"
+                            + (" (is the collector at home sending?)" if ROLE == "display" else ""))
     png = os.path.join(WEB_DIR, "bandwidth-day.png")
-    if not os.path.exists(png):
+    if ROLE == "collector":
+        pass   # no graphs here; the display machine draws them
+    elif not os.path.exists(png):
         warnings.append("no graphs drawn yet")
     elif time.time() - os.path.getmtime(png) > 3 * STEP:
         problems.append(f"graphs were last drawn {_age(os.path.getmtime(png))}")
@@ -4272,6 +4357,7 @@ CONFIG_KEYS = {
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
     "ELECTRICITY_ZONE": str, "SITE_NAME": str,
+    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str,
 }
 
 
@@ -4284,6 +4370,14 @@ PATH_KEYS = ("API_KEY_FILE", "RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTE
 
 
 def check_setting(key, val):
+    if key == "ROLE":
+        return None if val in ROLES else "ROLE must be all, collector or display"
+    if key == "DATA_DIR":
+        return None if not val or (os.path.isabs(val) and "\n" not in val) else "DATA_DIR must be an absolute path"
+    if key == "PUSH_TO":
+        if val and not PUSH_RE.match(val):
+            return "PUSH_TO must be user@host or user@host:port, e.g. unifi-rrd-in@status.lindb.net"
+        return None
     if key == "SITE_NAME":
         if val and not (re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$", val)
                         and len(val) <= 253):
@@ -4405,6 +4499,8 @@ def load_config():
             globals()[key] = val
     validate_config()
     globals()["ELECTRICITY_ZONE"] = ELECTRICITY_ZONE.strip().upper()
+    if ROLE == "collector" and not PUSH_TO:
+        raise Fail(f"{CONFIG_FILE}: ROLE = collector needs PUSH_TO (where to send the data)")
 
 
 def print_summary(v):
@@ -4517,6 +4613,8 @@ def main():
                    help="as root: write all data, settings and keys to FILE, to move to another server")
     g.add_argument("--import", dest="import_", nargs=2, metavar=("FILE", "DATA_DIR"),
                    help="as root, on a new installation: restore what --export wrote")
+    ap.add_argument("--display", action="store_true",
+                   help="with --import: set this machine up as the display machine (ROLE = display)")
     g.add_argument("--version", action="version", version="unifi-rrd " + VERSION)
     a = ap.parse_args()
 
@@ -4538,7 +4636,11 @@ def main():
                 raise Fail(problem)
             return 0
         if a.import_:
-            man, host = import_all(*a.import_)
+            man, host = import_all(*a.import_, display=a.display)
+            if a.display:
+                print(f"imported the servers, electricity and SSH key from {man.get('host')} as a display "
+                      "machine; the UniFi and IKEA data arrives from the collector")
+                return 0
             print(f"imported {len(man.get('rrds') or [])} RRD files and {len(man.get('files') or [])} "
                   f"state files from {man.get('host')} ({man.get('system')}); its own graphs are now "
                   f"those of a machine called {host!r}")
@@ -4555,6 +4657,8 @@ def main():
         if a.pair_dirigera:
             pair_dirigera(a.pair_dirigera)
             return 0
+        if (a.test or a.check) and ROLE == "display":
+            return display_check()
         if a.test or a.check:
             key = read_key()
             v = collect(key)
@@ -4602,6 +4706,9 @@ def main():
                 print(json.dumps(v, indent=2))
             if not v["gateways"]:
                 print("warning: no gateway with WAN counters found", file=sys.stderr)
+            if ROLE == "collector":
+                push_data(dry_run=True)
+                print(f"  sending to {PUSH_TO}: ok (tested with --dry-run)")
             return 0
 
         if os.geteuid() == 0 and not os.environ.get("UNIFI_RRD_ALLOW_ROOT"):
@@ -4611,7 +4718,7 @@ def main():
         if not shutil.which("rrdtool"):
             raise Fail("rrdtool is not installed (apt install rrdtool)")
         os.makedirs(os.path.dirname(RRD_FILE), exist_ok=True)
-        lock = open(RRD_FILE + ".lock", "w")
+        lock = open(os.path.join(_own_dir(), os.path.basename(RRD_FILE) + ".lock"), "w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -4658,7 +4765,7 @@ def export_all(path):
     data = _data_dir()
     if not os.path.isdir(data):
         raise Fail(f"no data folder {data}")
-    lock = open(RRD_FILE + ".lock", "a")
+    lock = open(os.path.join(_own_dir(), os.path.basename(RRD_FILE) + ".lock"), "a")
     fcntl.flock(lock, fcntl.LOCK_EX)   # wait for a running poll, and keep the next one out
     manifest = {"format": EXPORT_FORMAT, "version": VERSION, "time": int(time.time()),
                 "host": socket.gethostname().split(".")[0], "system": os.uname().sysname,
@@ -4717,7 +4824,17 @@ def _machine_name(rel, host):
     return rel
 
 
-def import_all(path, new_data):
+# What a display machine takes from an export: its own parts. The UniFi,
+# IKEA and Proxmox data arrives from the collector, and their credentials
+# stay at home.
+DISPLAY_OWN = ("m-", "machines.json", "electricity-", "elpris/")
+DISPLAY_DROP = ("CONSOLE", "FINGERPRINT", "API_KEY_FILE", "DIRIGERA_HUB", "DIRIGERA_TOKEN_FILE",
+                "DIRIGERA_FINGERPRINT", "PROXMOX_HOST", "PROXMOX_TOKEN_FILE", "PROXMOX_FINGERPRINT",
+                "PING_TARGET", "ROLE", "DATA_DIR", "PUSH_TO")
+HOME_RRDS = ("RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE", "APPS_RRD_FILE")
+
+
+def import_all(path, new_data, display=False):
     import tarfile
     if os.geteuid() != 0:
         raise Fail("run --import as root: it writes the settings, API key and tokens")
@@ -4750,8 +4867,13 @@ def import_all(path, new_data):
                 raise Fail(f"unsafe file name in the archive: {rel!r}")
             return rel
 
+        def wanted(rel):
+            return not display or rel.startswith(DISPLAY_OWN)
+
         # RRDs, restored from their dumps (the new rrdtool's own format)
         for rel in man.get("rrds") or []:
+            if not wanted(rel):
+                continue
             xml = member("rrd/" + safe(rel) + ".xml").decode()
             target = os.path.join(new_data, _machine_name(rel, host))
             if target != os.path.join(new_data, rel) and rel == "server-net.rrd":
@@ -4767,6 +4889,8 @@ def import_all(path, new_data):
         # state files
         records = {}
         for rel in man.get("files") or []:
+            if not wanted(rel):
+                continue
             raw = member("data/" + safe(rel))
             if rel == "server-status.json":   # its uptime record goes with the machine
                 rec = (json.loads(raw) or {}).get("record")
@@ -4787,6 +4911,8 @@ def import_all(path, new_data):
         lines = []
         for line in member("etc/unifi-rrd.conf").decode().splitlines():
             key = line.split("=", 1)[0].strip()
+            if display and (key in DISPLAY_DROP or key in HOME_RRDS or key == "USAGE_RRD_FILE"):
+                continue   # set below, or not needed here
             if key in HOST_ONLY_SETTINGS:
                 lines.append("# " + line + "    (from the old server; not used here)")
                 continue
@@ -4798,12 +4924,17 @@ def import_all(path, new_data):
         # default folder differs between systems (/var/lib on Debian,
         # /var/db on OpenBSD).
         present = {ln.split("=", 1)[0].strip() for ln in lines if "=" in ln and not ln.lstrip().startswith("#")}
-        for key in ("RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE", "APPS_RRD_FILE"):
+        home = os.path.join(new_data, "home") if display else new_data
+        if display:
+            lines += ["", "# A display machine: the UniFi, IKEA and Proxmox data arrives in",
+                      f"# {home} from the collector at home.", "ROLE = display", f"DATA_DIR = {new_data}"]
+            os.makedirs(home, exist_ok=True)
+        for key in HOME_RRDS:
             if key not in present:
-                lines.append(f"{key} = {os.path.join(new_data, os.path.basename(globals()[key]))}")
+                lines.append(f"{key} = {os.path.join(home, os.path.basename(globals()[key]))}")
         _write_private(CONFIG_FILE, "\n".join(lines) + "\n", 0o640, 0, None)
         for key, old_path in (man.get("secrets") or {}).items():
-            if key not in SECRET_SETTINGS:
+            if display or key not in SECRET_SETTINGS:
                 continue
             p = old_path.replace(old_data, new_data) if old_data else old_path
             for line in lines:   # where the settings now say it is
@@ -4837,12 +4968,102 @@ def create_missing_rrds():
             log.info("created %s", os.path.basename(path))
 
 
+# ------------------------------------------------ collector -> display --
+# A collector at home sends its data folder to the display machine after each
+# run, with rsync over SSH. On the display machine the receiving login's key
+# is limited to rrsync, write-only, into one folder (see the README), so the
+# collector can't read or change anything else there. rsync writes each file
+# under a temporary name and renames it, and --delay-updates puts all of a
+# run's files in place together, so the display never reads half a file.
+
+PUSH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*(:\d{1,5})?$")
+PUSH_EXCLUDE = (".ssh/", ".*", "*.log", "*.log.*", "*.lock", "health.json", "*.bak-*", "*.tmp",
+                # the display machine's own parts (left over here after a move)
+                "m-*", "machines.json", "electricity-*", "elpris/")
+PUSH_TIMEOUT = 240
+
+
+def push_data(dry_run=False):
+    m = PUSH_RE.match(PUSH_TO)
+    if not m:
+        raise Fail("PUSH_TO is not set (or not user@host[:port])")
+    dest, _, port = PUSH_TO.partition(":") if PUSH_TO.count(":") == 1 else (PUSH_TO, "", "")
+    # accept-new: the display machine's host key is learnt on the first
+    # connection (the installer makes it); a changed key is still refused.
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=10",
+           "-o", "StrictHostKeyChecking=accept-new"]
+    if port:
+        ssh += ["-p", port]
+    sshdir = os.path.join(_own_dir(), ".ssh")
+    if os.path.exists(os.path.join(sshdir, "id_ed25519")):
+        ssh += ["-i", os.path.join(sshdir, "id_ed25519"),
+                "-o", "UserKnownHostsFile=" + os.path.join(sshdir, "known_hosts")]
+    cmd = ["rsync", "-rt", "--chmod=D755,F644", "--delay-updates", "--timeout=120",
+           "-e", shlex.join(ssh)] + (["--dry-run"] if dry_run else [])
+    cmd += [f"--exclude={x}" for x in PUSH_EXCLUDE]
+    cmd += [os.path.dirname(RRD_FILE) + "/", dest + ":"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=PUSH_TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"sending to {dest} took more than {PUSH_TIMEOUT} seconds")
+    except OSError as e:
+        raise Fail(f"cannot run rsync: {e.strerror} (apt install rsync)")
+    if p.returncode != 0:
+        lines = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise Fail(f"sending to {dest} failed: " + (lines[-1] if lines else f"rsync exited with {p.returncode}")[:300])
+
+
+def display_check():
+    """--check on a display machine: what arrives from home, and what this
+    machine polls itself. Writes nothing."""
+    print(f"unifi-rrd {VERSION}, display machine; data from home in {os.path.dirname(RRD_FILE)}")
+    last = rrd_last(RRD_FILE) if os.path.exists(RRD_FILE) else None
+    if last is None:
+        print("  home data: nothing received yet (set up the collector: see the README)")
+    else:
+        print(f"  home data: last received {_age(last)}"
+              + ("" if time.time() - last <= 3 * STEP else " (late: is the collector sending?)"))
+        for what, on in (("IKEA", _shows("ikea")), ("Proxmox", _shows("proxmox")),
+                         ("home server", home_machine() is not None)):
+            print(f"  {what}: {'received' if on else 'none'}")
+    if SITE_NAME:
+        print(f"  pages: https://{SITE_NAME}/")
+    if SERVER_PAGE and MACHINES:
+        for mid, m in collect_ssh_machines(commit=False)[0].items():
+            print(f"  {m['title']} ({mid}): " + (f"ok, {m['host']}, up {fmt_uptime(m['uptime'])}"
+                                                  if m["online"] else f"NOT reachable: {m['error']}"))
+    if ELECTRICITY_ZONE:
+        try:
+            pts = fetch_price_day(_el_day(time.time()))
+            p = price_at(pts or [], time.time())
+            print(f"  electricity {ELECTRICITY_ZONE}: " + (f"now {p:.1f} öre/kWh" if p is not None
+                                                           else "no price for today yet"))
+        except Fail as e:
+            print(f"  electricity {ELECTRICITY_ZONE}: {e}")
+    return 0
+
+
+def _home_age_status(stamp):
+    """The footer on a display machine: when the collector's data is from."""
+    last = rrd_last(RRD_FILE) if os.path.exists(RRD_FILE) else None
+    if last is None:
+        return f"Updated {stamp} · waiting for the first data from home"
+    when = datetime.datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M")
+    if time.time() - last > 3 * STEP:
+        return f"Updated {stamp} · home data from {when}"
+    return f"Updated {when}"
+
+
 def run(graphs_only, health):
     """One run: collect and store every part, then draw and write the pages."""
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     status = f"Updated {stamp}" if not graphs_only else f"Graphs redrawn {stamp}"
-    step(health, "create RRDs", create_missing_rrds)
-    if not graphs_only:
+    home = ROLE != "display"   # this machine reads UniFi, IKEA and Proxmox itself
+    if home:
+        step(health, "create RRDs", create_missing_rrds)
+    elif not graphs_only:
+        status = _home_age_status(stamp)
+    if not graphs_only and home:
         key = step(health, "API key", read_key)
         v = step(health, "UniFi", collect, key) if key else None
         flows = None
@@ -4872,18 +5093,26 @@ def run(graphs_only, health):
             if v is not None:
                 step(health, "data usage", update_usage, key, v)
                 step(health, "overview", save_network_now, v, flows)
+        if PROXMOX_HOST.strip():
+            step(health, "Proxmox", lambda: update_proxmox_rrds(collect_proxmox()))
+        if DIRIGERA_HUB.strip():
+            step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
+    if not graphs_only:
         if SERVER_PAGE:
             step(health, "server", lambda: update_server_rrds(collect_server()))
             if MACHINES:
                 step(health, "machines", update_ssh_machines)
             elif _dashboard_dir():
                 step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))
-        if PROXMOX_HOST.strip():
-            step(health, "Proxmox", lambda: update_proxmox_rrds(collect_proxmox()))
         if ELECTRICITY_ZONE:
             step(health, "electricity", update_electricity)
-        if DIRIGERA_HUB.strip():
-            step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
+    if ROLE == "collector":   # the display machine draws the graphs and pages
+        if not graphs_only:
+            step(health, "send to " + PUSH_TO.split("@")[-1].split(":")[0], push_data)
+        health.save(prune=not graphs_only)
+        for line in health.changes:
+            print("unifi-rrd: " + line, file=sys.stderr)
+        return 1 if health.failing() else 0
 
     def graphs_part():
         errors = draw_due(graphs_only)

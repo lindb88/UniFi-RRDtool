@@ -62,24 +62,61 @@ set_setting() {
 
 RECONF=no
 IMPORT=
+ROLE_ARG=
+ALLOW_KEY=
 while [ $# -gt 0 ]; do
     case $1 in
         --reconfigure) RECONF=yes ;;
         --import) [ $# -ge 2 ] || die "--import needs the file made by unifi-rrd.py --export"
                   IMPORT=$2; shift ;;
-        *) die "unknown option $1 (options: --reconfigure, --import FILE)" ;;
+        --display) ROLE_ARG=display ;;
+        --collector) ROLE_ARG=collector ;;
+        --allow-collector) [ $# -ge 2 ] || die "--allow-collector needs the collector's public key line"
+                  ALLOW_KEY=$2; shift ;;
+        *) die "unknown option $1 (options: --reconfigure, --import FILE, --display, --collector, --allow-collector KEY)" ;;
     esac
     shift
 done
 [ -z "$IMPORT" ] || [ -f "$IMPORT" ] || die "$IMPORT not found"
 
+# On a display machine, the collector at home logs in as this user, whose key
+# can only write into $DATA/home with rrsync (see the README).
+RECV=unifi-rrd-in
+RECV_HOME=/var/lib/unifi-rrd-in
+HOME_DATA=$DATA/home
+
 [ "$(id -u)" = 0 ] || die "run this as root: first 'su -' (with the dash), then 'sh $0'"
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
-[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] ||
-    die "unifi-rrd.cron or apache-unifi-rrd.conf is missing next to install.sh"
+[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
+    die "unifi-rrd.cron or an apache-unifi-rrd*.conf is missing next to install.sh"
+
+if [ -n "$ALLOW_KEY" ]; then
+    # On the display machine: let the collector at home send its data.
+    id "$RECV" >/dev/null 2>&1 || die "$RECV not found: install this machine with 'sh $0 --display' first"
+    RRSYNC=$(command -v rrsync || true)
+    [ -n "$RRSYNC" ] || die "rrsync not found (it comes with rsync 3.2.4 and newer: apt install rsync)"
+    case $ALLOW_KEY in
+        "ssh-ed25519 "*|"ssh-rsa "*|"ecdsa-sha2-"*) ;;
+        *) die "that is not an SSH public key line (it starts with ssh-ed25519)" ;;
+    esac
+    case $ALLOW_KEY in *[!A-Za-z0-9\ +/=@._:-]*) die "unexpected characters in the key line" ;; esac
+    install -d -m 700 -o "$RECV" -g "$RECV" "$RECV_HOME/.ssh"
+    printf 'command="%s -wo -no-del %s",restrict %s\n' "$RRSYNC" "$HOME_DATA" "$ALLOW_KEY" \
+        > "$RECV_HOME/.ssh/authorized_keys"
+    chown "$RECV:$RECV" "$RECV_HOME/.ssh/authorized_keys"
+    chmod 600 "$RECV_HOME/.ssh/authorized_keys"
+    echo "The collector may now send its data here (write-only, into $HOME_DATA)."
+    echo "If sshd has AllowUsers or AllowGroups, add $RECV there."
+    exit 0
+fi
+
+ROLE=${ROLE_ARG:-$(setting ROLE)}
+ROLE=${ROLE:-all}
+case $ROLE in all|collector|display) ;; *) die "ROLE in $CONF must be all, collector or display" ;; esac
+[ "$ROLE" = all ] || echo "This machine: $ROLE (see 'A collector at home and the pages on a VPS' in the README)"
 
 say "1/6  Packages (rrdtool, apache2, python3, ping)"
-apt-get install -y rrdtool apache2 python3 fonts-dejavu-core iputils-ping >/dev/null ||
+apt-get install -y rrdtool apache2 python3 fonts-dejavu-core iputils-ping rsync >/dev/null ||
     die "apt-get could not install the packages; check the messages above"
 for cmd in rrdtool python3 ping a2enconf; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is missing after installing the packages"
@@ -93,8 +130,15 @@ id "$USER_NAME" >/dev/null 2>&1 ||
     useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin "$USER_NAME"
 install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$DATA" "$WEB"
 install -d -m 750 -o root -g "$USER_NAME" "$ETC"
-# Files a manual run as root left behind would stop the cron job: give them back.
-find "$DATA" "$WEB" -xdev ! -user "$USER_NAME" -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
+if [ "$ROLE" = display ]; then
+    id "$RECV" >/dev/null 2>&1 ||
+        useradd --system --home-dir "$RECV_HOME" --create-home --shell /bin/sh "$RECV"
+    install -d -m 755 -o "$RECV" -g "$RECV" "$HOME_DATA"
+fi
+# Files a manual run as root left behind would stop the cron job: give them back
+# (not the collector's folder on a display machine: that is $RECV's).
+find "$DATA" "$WEB" -xdev -path "$HOME_DATA" -prune -o ! -user "$USER_NAME" \
+    -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
 for f in "$CONF" "$KEY" "$ETC/dirigera.token" "$ETC/proxmox.token"; do
     [ -e "$f" ] && chown root:"$USER_NAME" "$f" && chmod 640 "$f"
 done
@@ -103,9 +147,12 @@ install -m 755 "$HERE/unifi-rrd.py" "$NEWBIN"
 "$NEWBIN" --version >/dev/null || die "the new unifi-rrd.py does not start"
 if [ -n "$IMPORT" ]; then
     echo "Importing the data, settings and keys from $IMPORT..."
-    UNIFI_RRD_CONF=$CONF "$NEWBIN" --import "$IMPORT" "$DATA" ||
+    IMPORT_AS=
+    [ "$ROLE" = display ] && IMPORT_AS=--display
+    UNIFI_RRD_CONF=$CONF "$NEWBIN" --import "$IMPORT" "$DATA" $IMPORT_AS ||
         die "the import failed (see above); nothing was imported"
-    find "$DATA" -xdev ! -user "$USER_NAME" -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
+    find "$DATA" -xdev -path "$HOME_DATA" -prune -o ! -user "$USER_NAME" \
+        -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
     for f in "$CONF" "$KEY" "$ETC/dirigera.token" "$ETC/proxmox.token"; do
         [ -e "$f" ] && chown root:"$USER_NAME" "$f" && chmod 640 "$f"
     done
@@ -113,7 +160,42 @@ fi
 echo "ok"
 
 say "3/6  Settings"
-if [ -f "$CONF" ] && [ -s "$KEY" ] && [ "$RECONF" = no ]; then
+if [ "$ROLE" = display ]; then
+    if [ ! -f "$CONF" ]; then
+        while :; do
+            ask "Page title" "Hemma"
+            TITLE=$REPLY
+            valid TITLE "$TITLE" && break
+        done
+        cat > "$CONF" <<EOF
+# unifi-rrd settings for a display machine, written by install.sh. Edit freely.
+# The UniFi, IKEA and Proxmox data arrives in $HOME_DATA from the collector.
+ROLE = display
+DATA_DIR = $DATA
+RRD_FILE = $HOME_DATA/router.rrd
+POE_RRD_FILE = $HOME_DATA/poe.rrd
+FLOWS_RRD_FILE = $HOME_DATA/flows.rrd
+INTERNET_RRD_FILE = $HOME_DATA/internet.rrd
+APPS_RRD_FILE = $HOME_DATA/apps.rrd
+SERVER_PAGE = 1
+TITLE = $TITLE
+EOF
+    else
+        set_setting ROLE display
+        echo "Keeping the settings in $CONF"
+    fi
+    chown root:"$USER_NAME" "$CONF"
+    chmod 640 "$CONF"
+    OLD_SITE=$(setting SITE_NAME)
+    if [ -z "$OLD_SITE" ] || [ "$RECONF" = yes ]; then
+        while :; do
+            ask "Web address for the pages (e.g. status.lindb.net)" "$OLD_SITE"
+            SITE=$REPLY
+            [ -n "$SITE" ] && valid SITE_NAME "$SITE" && break
+        done
+        set_setting SITE_NAME "$SITE"
+    fi
+elif [ -f "$CONF" ] && [ -s "$KEY" ] && [ "$RECONF" = no ]; then
     echo "Keeping the settings in $CONF (run with --reconfigure to change them)."
 else
     OLD_CONSOLE=https://192.168.1.1
@@ -188,6 +270,7 @@ EOF
     echo "Saved $CONF"
 fi
 
+if [ "$ROLE" != display ]; then
 say "     IKEA DIRIGERA hub (optional, read-only)"
 OLD_HUB=$(setting DIRIGERA_HUB)
 if grep -q '^DIRIGERA_HUB' "$CONF" && [ "$RECONF" = no ]; then
@@ -299,6 +382,42 @@ else
     fi
 fi
 
+fi   # not on a display machine
+
+if [ "$ROLE" = collector ]; then
+    # The display machine polls the other servers and fetches the prices.
+    if grep -q '^MACHINE\|^ELECTRICITY_ZONE' "$CONF"; then
+        sed 's/^\(MACHINE\|ELECTRICITY_ZONE\)\( *=.*\)$/# \1\2    (on the display machine now)/' "$CONF" > "$CONF.new"
+        cat "$CONF.new" > "$CONF"
+        rm -f "$CONF.new"
+        echo "Servers and electricity are polled by the display machine now (commented out here)."
+    fi
+    say "     Sending the data to the display machine"
+    OLD_PUSH=$(setting PUSH_TO)
+    if [ -z "$OLD_PUSH" ] || [ "$RECONF" = yes ] || [ "$ROLE_ARG" = collector ]; then
+        while :; do
+            ask "The display machine's receiving login (e.g. unifi-rrd-in@status.lindb.net, :port if not 22)" "$OLD_PUSH"
+            PUSH=$REPLY
+            [ -n "$PUSH" ] && valid PUSH_TO "$PUSH" && break
+        done
+        set_setting PUSH_TO "$PUSH"
+        set_setting ROLE collector
+        SSHDIR=$DATA/.ssh
+        if [ ! -f "$SSHDIR/id_ed25519" ]; then
+            install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$SSHDIR"
+            runuser -u "$USER_NAME" -- ssh-keygen -q -t ed25519 -N '' -f "$SSHDIR/id_ed25519" \
+                -C "$USER_NAME@$(hostname -s)"
+        fi
+        echo
+        echo "On the display machine, in the UniFi-RRDtool folder, as root, allow this collector:"
+        echo
+        echo "  sh install.sh --allow-collector '$(cat "$SSHDIR/id_ed25519.pub")'"
+        echo
+        ask "Press Enter when that is done (the test below tries a send)" ""
+    fi
+fi
+
+if [ "$ROLE" != collector ]; then
 say "     Other servers and electricity prices (from the Dashboard project)"
 DASHCONF=/etc/dashboard/collector.conf
 DASHSSH=/var/lib/dashboard/.ssh
@@ -363,6 +482,9 @@ else
     fi
 fi
 
+fi   # not on a collector
+
+if [ "$ROLE" != collector ]; then
 say "     Internet speed (optional)"
 OLD_DOWN=$(setting INTERNET_DOWN_MBIT)
 OLD_UP=$(setting INTERNET_UP_MBIT)
@@ -389,7 +511,9 @@ else
     if [ "$DOWN" = 0 ] && [ "$UP" = 0 ]; then echo "Skipped."; else echo "Saved: $DOWN/$UP Mbit/s"; fi
 fi
 
-say "4/6  Testing the connection to the router (with the new version)"
+fi   # not on a collector
+
+say "4/6  Testing (with the new version)"
 chown root:"$USER_NAME" "$CONF"
 chmod 640 "$CONF"
 if ! runuser -u "$USER_NAME" -- "$NEWBIN" --check; then
@@ -401,7 +525,49 @@ echo "Installed $BIN"
 say "5/6  Cron job and Apache"
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
 APACHE_CONF=/etc/apache2/conf-available/unifi-rrd.conf
-if [ -e "$APACHE_CONF" ]; then
+SITE=$(setting SITE_NAME)
+if [ "$ROLE" = collector ]; then
+    echo "No pages here: the display machine draws them."
+    if a2query -c unifi-rrd >/dev/null 2>&1; then
+        echo "  (the old pages at /$URL_PATH/ stop updating; 'a2disconf unifi-rrd' removes them,"
+        echo "   or redirect them: see the README)"
+    fi
+elif [ -n "$SITE" ]; then
+    SITE_CONF=/etc/apache2/sites-available/unifi-rrd.conf
+    if [ -e "$SITE_CONF" ]; then
+        echo "Keeping your Apache site $SITE_CONF"
+    else
+        sed -e "s|@SITE@|$SITE|g" -e "s|@WEB@|$WEB|g" "$HERE/apache-unifi-rrd-site.conf" > "$SITE_CONF"
+        a2enmod -q headers >/dev/null 2>&1 || true
+        a2ensite -q unifi-rrd
+        if apache2ctl configtest >/dev/null 2>&1; then
+            systemctl reload apache2 2>/dev/null || systemctl restart apache2
+            echo "Installed and enabled the site $SITE ($SITE_CONF)"
+        else
+            a2dissite -q unifi-rrd
+            die "Apache does not accept the new site (apache2ctl configtest); it was disabled again"
+        fi
+    fi
+    if [ ! -d "/etc/letsencrypt/live/$SITE" ]; then
+        echo
+        echo "HTTPS: certbot can get a free Let's Encrypt certificate for $SITE and renew it."
+        echo "$SITE must point at this server, and port 80 must reach it (behind Cloudflare's"
+        echo "proxy: set the DNS record to 'DNS only' while it runs; see the README)."
+        ask "Get a certificate now? (y/n)" "y"
+        if yes_no "$REPLY"; then
+            apt-get install -y certbot python3-certbot-apache >/dev/null ||
+                die "apt-get could not install certbot"
+            ask "Email for expiry notices from Let's Encrypt (or none)" "none"
+            case $REPLY in none|"") EMAIL="--register-unsafely-without-email" ;; *) EMAIL="-m $REPLY" ;; esac
+            if certbot --apache -d "$SITE" --non-interactive --agree-tos $EMAIL --redirect; then
+                echo "HTTPS is on: https://$SITE/ (certbot renews it by itself)"
+            else
+                echo "No certificate yet (see above); the pages are on http://$SITE/ meanwhile."
+                echo "Try again later with: certbot --apache -d $SITE"
+            fi
+        fi
+    fi
+elif [ -e "$APACHE_CONF" ]; then
     # Installed before: leave it, and whether it's enabled, as you set it.
     echo "Keeping your Apache config $APACHE_CONF"
     cmp -s "$HERE/apache-unifi-rrd.conf" "$APACHE_CONF" ||
@@ -426,7 +592,19 @@ runuser -u "$USER_NAME" -- "$BIN" --health || true
 
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 say "Done."
-echo "Open:  http://${IP:-this-server}/$URL_PATH/"
+if [ "$ROLE" = collector ]; then
+    echo "This machine collects and sends to $(setting PUSH_TO) every 5 minutes."
+elif [ -n "$(setting SITE_NAME)" ]; then
+    echo "Open:  https://$(setting SITE_NAME)/  (http:// until there is a certificate)"
+else
+    echo "Open:  http://${IP:-this-server}/$URL_PATH/"
+fi
+if [ "$ROLE" = display ]; then
+    echo
+    SITE=$(setting SITE_NAME)
+    echo "Next, on the collector at home (as root):  sh install.sh --collector"
+    echo "It sends here as $RECV@${SITE:-$(hostname -f)}, and prints the line to allow it with."
+fi
 echo
 echo "The graphs update every 5 minutes. Bandwidth needs two runs (10 minutes)"
 echo "before it shows anything. Check everything at any time with:"
