@@ -1692,6 +1692,114 @@ cat "$f"
             self.assertEqual(check_graph(self.m.graph_defs(n, "day")[1]), [], n)
 
 
+# ------------------------------------------------- moving to OpenBSD --
+
+@unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "export and import run as root")
+class MoveTests(Base):
+    """--export on the old server, --import on the new one."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.tmp, "fake-state")
+        os.makedirs(self.state)
+        os.environ["FAKE_RRD_STATE"] = self.state
+        m = self.m
+        m.API_KEY_FILE = os.path.join(self.tmp, "etc-old", "api.key")
+        os.makedirs(os.path.dirname(m.API_KEY_FILE))
+        with open(m.API_KEY_FILE, "w") as fh:
+            fh.write("secret-api-key\n")
+        m.CONFIG_FILE = os.path.join(self.tmp, "etc-old", "unifi-rrd.conf")
+        with open(m.CONFIG_FILE, "w") as fh:
+            fh.write(f"CONSOLE = https://192.168.1.1\nAPI_KEY_FILE = {m.API_KEY_FILE}\n"
+                     f"RRD_FILE = {self.data}/router.rrd\nSERVER_DISKS = / /home\n"
+                     "MACHINE = vps1 _dashboard@wraith.example VPS 1\nELECTRICITY_ZONE = SE1\n")
+        m.create_rrd()
+        m.update_server_rrds({"cpu": 5.0, "uptime": 1000, "mem": [1e9, 4e9], "disks": {"/": [1e9, 2e9]},
+                              "net": {"eth0": [100, 200]}, "temps": {"Package id 0": 50.0},
+                              "host": "ghost", "record": {"seconds": 9e6, "boot": 1, "until": 2}})
+        m._save(os.path.join(self.data, "usage.state"), {"v": 2})
+        m._save(os.path.join(self.data, "health.json"), {"x": 1})
+        os.makedirs(os.path.join(self.data, ".ssh"))
+        for f, text in (("id_ed25519", "PRIVATE"), ("config", f"IdentityFile {self.data}/.ssh/id_ed25519\n")):
+            with open(os.path.join(self.data, ".ssh", f), "w") as fh:
+                fh.write(text)
+        self.archive = os.path.join(self.tmp, "export.tar.gz")
+
+    def tearDown(self):
+        os.environ.pop("FAKE_RRD_STATE", None)
+        super().tearDown()
+
+    def ds_types(self, rrd):
+        path = os.path.join(self.state, os.path.abspath(rrd).replace("/", "%") + ".json")
+        with open(path) as fh:
+            return {d["name"]: d["type"] for d in json.load(fh)["ds"]}
+
+    def do_import(self):
+        new = load_module()
+        new.CONFIG_FILE = os.path.join(self.tmp, "etc-new", "unifi-rrd.conf")
+        os.makedirs(os.path.dirname(new.CONFIG_FILE), exist_ok=True)
+        self.new_data = os.path.join(self.tmp, "db", "unifi-rrd")
+        return new, new.import_all(self.archive, self.new_data)
+
+    def test_export_then_import(self):
+        man = self.m.export_all(self.archive)
+        self.assertEqual(os.stat(self.archive).st_mode & 0o777, 0o600)     # it holds keys
+        self.assertIn("router.rrd", man["rrds"])
+        self.assertNotIn("health.json", man["files"])
+        new, (man, host) = self.do_import()
+        d = self.new_data
+        self.assertEqual(host, socket.gethostname().split(".")[0])
+        self.assertTrue(os.path.exists(os.path.join(d, "router.rrd")))
+        self.assertTrue(os.path.exists(os.path.join(d, f"m-{host}-cpu.rrd")))   # this machine -> a machine
+        self.assertFalse(os.path.exists(os.path.join(d, "server-cpu.rrd")))
+        net = self.ds_types(os.path.join(d, f"m-{host}-net.rrd"))
+        self.assertEqual(set(net.values()), {"GAUGE"})                     # counters -> rates
+        self.assertEqual(set(self.ds_types(os.path.join(d, "router.rrd")).values()) - {"GAUGE", "DERIVE"}, set())
+        self.assertIn("DERIVE", self.ds_types(os.path.join(d, "router.rrd")).values())   # others unchanged
+        rec = json.loads(read(os.path.join(d, "machines.json")))["records"][host]
+        self.assertEqual(rec["seconds"], 9e6)
+        self.assertTrue(os.path.exists(os.path.join(d, f"m-{host}-names.json")))
+        conf = read(new.CONFIG_FILE)
+        self.assertIn(f"RRD_FILE = {d}/router.rrd", conf)
+        self.assertIn(f"FLOWS_RRD_FILE = {d}/flows.rrd", conf)             # named, for the new default folder
+        self.assertIn("# SERVER_DISKS = / /home", conf)                    # only for the old server
+        self.assertIn("MACHINE = vps1", conf)
+        self.assertEqual(os.stat(new.CONFIG_FILE).st_mode & 0o777, 0o640)
+        self.assertEqual(read(self.m.API_KEY_FILE), "secret-api-key\n")
+        ssh = os.path.join(d, ".ssh")
+        self.assertEqual(read(os.path.join(ssh, "id_ed25519")), "PRIVATE")
+        self.assertEqual(os.stat(os.path.join(ssh, "id_ed25519")).st_mode & 0o777, 0o600)
+        self.assertEqual(read(os.path.join(ssh, "config")), f"IdentityFile {ssh}/id_ed25519\n")
+        new.load_config()                                                  # the result loads
+        self.assertEqual(new.RRD_FILE, os.path.join(d, "router.rrd"))
+
+    def test_import_never_overwrites(self):
+        self.m.export_all(self.archive)
+        new, _ = self.do_import()
+        with self.assertRaisesRegex(Exception, "already has RRD files"):
+            self.do_import()
+        os.remove(os.path.join(self.new_data, "router.rrd"))
+        for f in os.listdir(self.new_data):
+            if f.endswith(".rrd"):
+                os.remove(os.path.join(self.new_data, f))
+        with self.assertRaisesRegex(Exception, "already exists"):
+            self.do_import()
+
+    def test_record_survives_until_the_machine_is_polled(self):
+        self.m.export_all(self.archive)
+        new, (man, host) = self.do_import()
+        new.RRD_FILE = os.path.join(self.new_data, "router.rrd")
+        new.update_machine_rrds({"vps1": {"title": "VPS 1", "online": True, "uptime": 10, "cpu": None,
+                                          "mem": [None, None], "disks": {}, "net": {}}})
+        saved = json.loads(read(os.path.join(self.new_data, "machines.json")))
+        self.assertIn(host, saved["records"])                              # kept while not listed
+        time.sleep(1.05)
+        new.update_machine_rrds({host: {"title": host, "online": True, "uptime": 50, "cpu": None,
+                                        "mem": [None, None], "disks": {}, "net": {}}})
+        saved = json.loads(read(os.path.join(self.new_data, "machines.json")))
+        self.assertEqual(saved["machines"][host]["record"]["seconds"], 9e6)  # the old record still counts
+
+
 # ------------------------------------------------ graph definitions --
 
 RPN_OPS = set("""+ - * / % ADDNAN LT LE GT GE EQ NE IF UN ISINF MIN MAX MINNAN MAXNAN LIMIT DUP POP EXC

@@ -58,11 +58,17 @@ set_setting() {
 }
 
 RECONF=no
-case "${1:-}" in
-    --reconfigure) RECONF=yes ;;
-    "") ;;
-    *) die "unknown option ${1}; the only option is --reconfigure" ;;
-esac
+IMPORT=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --reconfigure) RECONF=yes ;;
+        --import) [ $# -ge 2 ] || die "--import needs the file made by unifi-rrd.py --export"
+                  IMPORT=$2; shift ;;
+        *) die "unknown option $1 (options: --reconfigure, --import FILE)" ;;
+    esac
+    shift
+done
+[ -z "$IMPORT" ] || [ -f "$IMPORT" ] || die "$IMPORT not found"
 
 [ "$(uname -s)" = OpenBSD ] || die "this installer is for OpenBSD; on Debian use install.sh"
 [ "$(id -u)" = 0 ] || die "run this as root, for example: doas sh $0"
@@ -70,6 +76,8 @@ esac
 
 say "1/6  Packages (python3, rrdtool)"
 pkg_add -I python%3 rrdtool || die "pkg_add could not install the packages; check the messages above"
+# The font the graphs use; without it rrdtool falls back to another one.
+pkg_add -I dejavu-fonts >/dev/null 2>&1 || echo "note: dejavu-fonts not installed; the graphs use another font"
 for cmd in rrdtool python3 ping httpd; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is missing after installing the packages"
 done
@@ -90,6 +98,15 @@ done
 # The new version waits here until it has passed the test in step 4.
 install -o root -g bin -m 755 "$HERE/unifi-rrd.py" "$NEWBIN"
 "$NEWBIN" --version >/dev/null || die "the new unifi-rrd.py does not start"
+if [ -n "$IMPORT" ]; then
+    echo "Importing the data, settings and keys from $IMPORT..."
+    UNIFI_RRD_CONF=$CONF "$NEWBIN" --import "$IMPORT" "$DATA" ||
+        die "the import failed (see above); nothing was imported"
+    find "$DATA" -xdev ! -user "$USER_NAME" -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
+    for f in "$CONF" "$KEY" "$ETC/dirigera.token" "$ETC/proxmox.token"; do
+        [ -e "$f" ] && chown root:"$USER_NAME" "$f" && chmod 640 "$f"
+    done
+fi
 echo "ok"
 
 say "3/6  Settings"

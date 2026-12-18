@@ -10,7 +10,8 @@ agent, every 5 minutes, and once an hour asks it for pending OS updates.
 
 ## Build and deploy
 
-On the main server, as root (needs Go 1.24: `apt install golang-go`):
+On the main server, as root (needs Go 1.24: `pkg_add go` on OpenBSD,
+`apt install golang-go` on Debian):
 
 ```
 agent/build.sh
@@ -21,8 +22,10 @@ agent/deploy-agent.sh -p 4123 -s vps1 -t "VPS 1" thunder@wraith.lindb.net
 uploads the right agent over SSH, runs `install-agent.sh` there as root
 (`-b su`, `sudo` or `doas`), checks that the `unifi-rrd` user can log in
 and, with `-s`, adds a `MACHINE` line to `/etc/unifi-rrd/unifi-rrd.conf`.
-To upgrade an agent later, run it again without `-s`. The `unifi-rrd`
-user's key is made on first use (`/var/lib/unifi-rrd/.ssh/id_ed25519`).
+To upgrade an agent later, run it again without `-s`. The service user's
+key (`_unifirrd` on OpenBSD, `unifi-rrd` on Debian) is made on first use, in
+the data folder: `/var/db/unifi-rrd/.ssh/id_ed25519` on OpenBSD,
+`/var/lib/unifi-rrd/.ssh/id_ed25519` on Debian.
 
 On the remote server the key is limited to the agent:
 

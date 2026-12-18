@@ -15,6 +15,11 @@ import time
 
 
 def state_path(rrd):
+    # FAKE_RRD_STATE=<folder> keeps the state out of the data folder (for
+    # tests that copy the whole folder, like --export).
+    folder = os.environ.get("FAKE_RRD_STATE")
+    if folder:
+        return os.path.join(folder, os.path.abspath(rrd).replace("/", "%") + ".json")
     return rrd + ".fake.json"
 
 
@@ -105,6 +110,27 @@ def main(args):
                 fail("expected %d data source readings (got %d)" % (len(cols), len(vals)))
             st["rows"].append({"t": ts, "v": dict(zip(cols, vals))})
             st["last"] = ts
+        save(rrd, st)
+    elif cmd == "dump":            # XML-ish, with the parts a real dump has that matter here
+        st = load(rest[0])
+        out = ["<rrd>"]
+        for d in st["ds"]:
+            out.append(f"<ds><name> {d['name']} </name><type> {d.get('type', 'GAUGE')} </type>"
+                       f"<last_ds> 123 </last_ds></ds>")
+        out.append("<!-- fake:" + json.dumps(st) + " -->")
+        out.append("</rrd>")
+        print("\n".join(out))
+    elif cmd == "restore":         # restore <xml> <rrd>; never overwrites
+        import re
+        xml_path, rrd = rest[-2], rest[-1]
+        if os.path.exists(rrd) or os.path.exists(state_path(rrd)):
+            fail(f"{rrd} exists")
+        text = open(xml_path).read()
+        st = json.loads(re.search(r"<!-- fake:(.*) -->", text).group(1))
+        for d, t in zip(st["ds"], re.findall(r"<type>\s*(\w+)\s*</type>", text)):
+            d["type"] = t
+        st["last_ds"] = re.findall(r"<last_ds>([^<]*)</last_ds>", text)
+        open(rrd, "w").close()
         save(rrd, st)
     elif cmd == "graph":
         with open(rest[0], "wb") as fh:

@@ -102,6 +102,9 @@ git clone https://github.com/lindb88/UniFi-RRDtool.git
 doas sh UniFi-RRDtool/install-openbsd.sh
 ```
 
+(To move an existing installation here with its history, see *Moving to
+another server*.)
+
 (`install.sh` also works: on OpenBSD it hands over to `install-openbsd.sh`.)
 It asks the same questions and then:
 
@@ -119,6 +122,75 @@ the pages on your LAN, block port 80 from outside in `pf.conf`.
 
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
 `git pull` and running the installer again.
+
+## Moving to another server (e.g. from Debian to OpenBSD)
+
+Everything moves with its history: graphs, data usage, records, settings,
+the API key and tokens, and the SSH key for the other servers. The old
+server's own graphs (CPU, memory, disks, network, uptime) carry on as a
+monitored server named after it; its temperatures are kept in a file but
+not shown, as for other servers.
+
+On the old server (ghost), as root:
+
+```
+git pull && sh install.sh                       # takes over from the Dashboard project first, if it runs there
+runuser -u unifi-rrd -- unifi-rrd.py --check    # VPS 1, VPS 2 and the prices should answer
+rm /etc/cron.d/unifi-rrd                        # stop collecting here
+unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
+scp /root/unifi-rrd-export.tar.gz thunder@openbsd-box:
+```
+
+The archive holds the API key and the SSH key: it is readable only by
+root; delete it on both servers when you're done. `--export` waits for a
+running poll to finish; data collected after it stays on the old server
+(stop the cron job first, as above, so there is nothing).
+
+On the new server (OpenBSD), as root:
+
+```
+git clone https://github.com/lindb88/UniFi-RRDtool.git
+doas sh UniFi-RRDtool/install-openbsd.sh --import /home/thunder/unifi-rrd-export.tar.gz
+```
+
+`--import` restores every RRD from its dump with the new server's own
+rrdtool (so a different OS, rrdtool version or CPU doesn't matter), writes
+the settings with the new data folder (`/var/db/unifi-rrd`), and leaves
+out the settings that only fit the old server (`SERVER_INTERFACES`,
+`SERVER_DISKS`, `DASHBOARD_DATA`: commented, not deleted). It refuses to
+run into an installation that already has data or settings, so it can't
+overwrite anything. The installer then goes on as an upgrade: it keeps
+the imported settings and asks only about anything missing.
+
+Then put the old server on the Servers page, so its graphs carry on (Go is
+needed to build the agent):
+
+```
+pkg_add go
+UniFi-RRDtool/agent/build.sh
+doas UniFi-RRDtool/agent/deploy-agent.sh -s ghost -t ghost thunder@ghost.lan
+```
+
+The id after `-s` must be the old server's short host name (the one
+`--import` printed), so it continues the history.
+
+**The address.** The pages are now served by httpd on the OpenBSD box.
+To keep `https://lindb.net/router/`, either point lindb.net (or the
+Cloudflare origin) at the OpenBSD box, or let the old server's Apache pass
+`/router/` on to it:
+
+```
+a2enmod proxy proxy_http
+# in the site that serves lindb.net, replacing the old /router alias:
+ProxyPass        /router/ http://OPENBSD-BOX/router/
+ProxyPassReverse /router/ http://OPENBSD-BOX/router/
+apache2ctl configtest && systemctl reload apache2
+```
+
+When everything works, remove the old installation's files on the old
+server (`/var/lib/unifi-rrd`, `/var/www/unifi-rrd`, `/etc/unifi-rrd`,
+`/usr/local/bin/unifi-rrd.py`, and `a2disconf unifi-rrd` unless you use its
+Apache settings for the proxy).
 
 ## Checking that it works
 

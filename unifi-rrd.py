@@ -108,6 +108,7 @@ import fcntl
 import glob
 import hashlib
 import html
+import io
 import logging
 import logging.handlers
 import http.client
@@ -126,7 +127,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.2"
+VERSION = "2.3"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1652,10 +1653,16 @@ def update_ssh_machines():
 
 
 def update_machine_rrds(machines):
-    saved = _load(_server_file("machines.json"), {}).get("machines", {})
+    saved_all = _load(_server_file("machines.json"), {})
+    saved_all = saved_all if isinstance(saved_all, dict) else {}
+    saved = saved_all.get("machines") or {}
+    # Uptime records outlive a machine's place in the list (e.g. one that was
+    # moved here with --import and whose agent isn't set up yet).
+    records = saved_all.get("records") or {}
     now = time.time()
     for mid, m in machines.items():
-        rec = (saved.get(mid) or {}).get("record") or {}
+        recs = [r for r in ((saved.get(mid) or {}).get("record"), records.get(mid)) if r]
+        rec = max(recs, key=lambda r: r.get("seconds", 0)) if recs else {}
         if m["online"]:
             f = lambda kind: _server_file(f"m-{mid}-{kind}.rrd")
             if m["uptime"] is not None:
@@ -1681,7 +1688,9 @@ def update_machine_rrds(machines):
             _merge_names(_server_file(f"m-{mid}-names.json"), names)
         m["record"] = rec
         m["time"] = int(now)
-    _save(_server_file("machines.json"), {"machines": machines, "order": list(machines)})
+        if rec:
+            records[mid] = rec
+    _save(_server_file("machines.json"), {"machines": machines, "order": list(machines), "records": records})
 
 
 def machine_html(mid, m):
@@ -4492,6 +4501,10 @@ def main():
     g.add_argument("--fingerprint", metavar="URL", help="print the console's certificate fingerprint")
     g.add_argument("--pair-dirigera", metavar="HUB",
                    help="pair with an IKEA DIRIGERA hub (press its button when asked)")
+    g.add_argument("--export", metavar="FILE",
+                   help="as root: write all data, settings and keys to FILE, to move to another server")
+    g.add_argument("--import", dest="import_", nargs=2, metavar=("FILE", "DATA_DIR"),
+                   help="as root, on a new installation: restore what --export wrote")
     g.add_argument("--version", action="version", version="unifi-rrd " + VERSION)
     a = ap.parse_args()
 
@@ -4512,7 +4525,19 @@ def main():
             if problem:
                 raise Fail(problem)
             return 0
+        if a.import_:
+            man, host = import_all(*a.import_)
+            print(f"imported {len(man.get('rrds') or [])} RRD files and {len(man.get('files') or [])} "
+                  f"state files from {man.get('host')} ({man.get('system')}); its own graphs are now "
+                  f"those of a machine called {host!r}")
+            return 0
         load_config()
+        if a.export:
+            man = export_all(a.export)
+            print(f"wrote {a.export}: {len(man['rrds'])} RRD files, {len(man['files'])} state files, "
+                  f"settings, {len(man['secrets'])} keys/tokens, SSH key: {'yes' if man['ssh'] else 'no'}. "
+                  "It holds the API key: copy it with scp and delete it afterwards.")
+            return 0
         if a.health:
             return health_report()
         if a.pair_dirigera:
@@ -4586,6 +4611,209 @@ def main():
     except Fail as e:
         print("unifi-rrd: " + str(e), file=sys.stderr)
         return 1
+
+
+# -------------------------------------------------------------- moving --
+# Moving unifi-rrd to another server (e.g. from Debian to OpenBSD) with its
+# history. --export, as root on the old server, writes one archive: every
+# RRD as an rrdtool dump (XML, so it doesn't matter that the new server's
+# rrdtool, OS or CPU differ), the state files, the settings, the API key
+# and tokens, and the SSH key for the other servers. --import, as root on
+# the new server (install-openbsd.sh --import does it), restores them. The
+# old server's own graphs ("this machine") become a monitored machine named
+# after it, with their history: the files and their data sources are the
+# same except that network traffic is stored as rates (GAUGE) instead of
+# counters (DERIVE), and the dump already holds rates.
+
+EXPORT_FORMAT = 1
+EXPORT_SKIP = ("health.json",)
+MACHINE_KINDS = ("uptime", "cpu", "mem", "disk", "net", "temp")
+SECRET_SETTINGS = ("API_KEY_FILE", "DIRIGERA_TOKEN_FILE", "PROXMOX_TOKEN_FILE")
+HOST_ONLY_SETTINGS = ("SERVER_INTERFACES", "SERVER_DISKS", "DASHBOARD_DATA")
+
+
+def _tar_add_bytes(tar, name, data, mode=0o600):
+    import tarfile
+    info = tarfile.TarInfo(name)
+    info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+    tar.addfile(info, io.BytesIO(data))
+
+
+def export_all(path):
+    import tarfile
+    if os.geteuid() != 0:
+        raise Fail("run --export as root: it reads the API key and tokens")
+    data = _data_dir()
+    if not os.path.isdir(data):
+        raise Fail(f"no data folder {data}")
+    lock = open(RRD_FILE + ".lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)   # wait for a running poll, and keep the next one out
+    manifest = {"format": EXPORT_FORMAT, "version": VERSION, "time": int(time.time()),
+                "host": socket.gethostname().split(".")[0], "system": os.uname().sysname,
+                "data": data, "web": WEB_DIR, "rrds": [], "files": [], "secrets": {}, "ssh": []}
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # it holds keys
+    try:
+        with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w:gz") as tar:
+            for dirpath, dirs, files in os.walk(data):
+                dirs[:] = sorted(d for d in dirs if d != ".ssh")
+                for f in sorted(files):
+                    full = os.path.join(dirpath, f)
+                    rel = os.path.relpath(full, data)
+                    if os.path.islink(full) or ".bak-" in f or f.endswith((".tmp", ".lock", ".log")) \
+                            or ".log." in f or f in EXPORT_SKIP:
+                        continue
+                    if f.endswith(".rrd"):
+                        _tar_add_bytes(tar, "rrd/" + rel + ".xml", rrdtool("dump", full).encode())
+                        manifest["rrds"].append(rel)
+                    elif f.endswith((".json", ".state")):
+                        with open(full, "rb") as src:
+                            _tar_add_bytes(tar, "data/" + rel, src.read())
+                        manifest["files"].append(rel)
+            with open(CONFIG_FILE, "rb") as src:
+                _tar_add_bytes(tar, "etc/unifi-rrd.conf", src.read())
+            on = {"API_KEY_FILE": True, "DIRIGERA_TOKEN_FILE": bool(DIRIGERA_HUB.strip()),
+                  "PROXMOX_TOKEN_FILE": bool(PROXMOX_HOST.strip())}
+            for key in SECRET_SETTINGS:
+                p = globals().get(key)
+                if on[key] and p and os.path.isfile(p):
+                    with open(p, "rb") as src:
+                        _tar_add_bytes(tar, f"secret/{key}", src.read())
+                    manifest["secrets"][key] = p
+            sshdir = os.path.join(data, ".ssh")
+            for f in ("id_ed25519", "id_ed25519.pub", "known_hosts", "config"):
+                if os.path.isfile(os.path.join(sshdir, f)):
+                    with open(os.path.join(sshdir, f), "rb") as src:
+                        _tar_add_bytes(tar, "ssh/" + f, src.read())
+                    manifest["ssh"].append(f)
+            _tar_add_bytes(tar, "manifest.json", json.dumps(manifest, indent=1).encode(), 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+    return manifest
+
+
+def _machine_name(rel, host):
+    """server-cpu.rrd -> m-<host>-cpu.rrd (this machine becomes a monitored one)."""
+    for kind in MACHINE_KINDS:
+        if rel == f"server-{kind}.rrd":
+            return f"m-{host}-{kind}.rrd"
+    if rel == "server-names.json":
+        return f"m-{host}-names.json"
+    return rel
+
+
+def import_all(path, new_data):
+    import tarfile
+    if os.geteuid() != 0:
+        raise Fail("run --import as root: it writes the settings, API key and tokens")
+    if not os.path.isabs(new_data):
+        raise Fail("the data folder must be an absolute path")
+    os.makedirs(new_data, exist_ok=True)
+    if any(f.endswith(".rrd") for f in os.listdir(new_data)):
+        raise Fail(f"{new_data} already has RRD files; import only into a new installation "
+                   "(nothing was changed)")
+    if os.path.exists(CONFIG_FILE) and os.path.getsize(CONFIG_FILE):
+        raise Fail(f"{CONFIG_FILE} already exists; move it away first (nothing was changed)")
+    with tarfile.open(path, "r:gz") as tar:
+        def member(name):
+            try:
+                m = tar.getmember(name)
+            except KeyError:
+                raise Fail(f"the archive has no {name}")
+            if not m.isfile():
+                raise Fail(f"{name} in the archive is not a file")
+            return tar.extractfile(m).read()
+
+        man = json.loads(member("manifest.json"))
+        if man.get("format") != EXPORT_FORMAT:
+            raise Fail("this archive was made by another version of unifi-rrd.py --export")
+        host = re.sub(r"[^A-Za-z0-9_-]", "", str(man.get("host") or "old"))[:64] or "old"
+        old_data = str(man.get("data") or "")
+
+        def safe(rel):
+            if rel.startswith("/") or ".." in rel.split("/") or not rel:
+                raise Fail(f"unsafe file name in the archive: {rel!r}")
+            return rel
+
+        # RRDs, restored from their dumps (the new rrdtool's own format)
+        for rel in man.get("rrds") or []:
+            xml = member("rrd/" + safe(rel) + ".xml").decode()
+            target = os.path.join(new_data, _machine_name(rel, host))
+            if target != os.path.join(new_data, rel) and rel == "server-net.rrd":
+                xml = re.sub(r"<type>\s*DERIVE\s*</type>", "<type> GAUGE </type>", xml)
+                xml = re.sub(r"<last_ds>[^<]*</last_ds>", "<last_ds>U</last_ds>", xml)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", suffix=".xml", dir=new_data, delete=False) as fh:
+                fh.write(xml)
+            try:
+                rrdtool("restore", fh.name, target)
+            finally:
+                os.remove(fh.name)
+        # state files
+        records = {}
+        for rel in man.get("files") or []:
+            raw = member("data/" + safe(rel))
+            if rel == "server-status.json":   # its uptime record goes with the machine
+                rec = (json.loads(raw) or {}).get("record")
+                if rec:
+                    records[host] = rec
+                continue
+            target = os.path.join(new_data, _machine_name(rel, host))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as fh:
+                fh.write(raw)
+        mpath = os.path.join(new_data, "machines.json")
+        m = _load(mpath, {})
+        m = m if isinstance(m, dict) else {}
+        m.setdefault("records", {}).update(records)
+        _save(mpath, m)
+        # settings: the same, with the new data folder; settings that only
+        # make sense on the old server are left out
+        lines = []
+        for line in member("etc/unifi-rrd.conf").decode().splitlines():
+            key = line.split("=", 1)[0].strip()
+            if key in HOST_ONLY_SETTINGS:
+                lines.append("# " + line + "    (from the old server; not used here)")
+                continue
+            if old_data and "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                line = k + "=" + v.replace(old_data, new_data)
+            lines.append(line)
+        # Files that default to the data folder: name them here, since the
+        # default folder differs between systems (/var/lib on Debian,
+        # /var/db on OpenBSD).
+        present = {ln.split("=", 1)[0].strip() for ln in lines if "=" in ln and not ln.lstrip().startswith("#")}
+        for key in ("RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE", "APPS_RRD_FILE"):
+            if key not in present:
+                lines.append(f"{key} = {os.path.join(new_data, os.path.basename(globals()[key]))}")
+        _write_private(CONFIG_FILE, "\n".join(lines) + "\n", 0o640, 0, None)
+        for key, old_path in (man.get("secrets") or {}).items():
+            if key not in SECRET_SETTINGS:
+                continue
+            p = old_path.replace(old_data, new_data) if old_data else old_path
+            for line in lines:   # where the settings now say it is
+                k, _, v = line.partition("=")
+                if k.strip() == key:
+                    p = v.strip().strip("\"'")
+            if not os.path.isabs(p):
+                raise Fail(f"{key} is not an absolute path")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            _write_private(p, member(f"secret/{key}").decode(), 0o640, 0, None)
+        sshdir = os.path.join(new_data, ".ssh")
+        if man.get("ssh"):
+            os.makedirs(sshdir, mode=0o700, exist_ok=True)
+            os.chmod(sshdir, 0o700)
+            for f in man["ssh"]:
+                if f not in ("id_ed25519", "id_ed25519.pub", "known_hosts", "config"):
+                    continue
+                raw = member("ssh/" + f)
+                if f == "config" and old_data:
+                    raw = raw.replace((old_data + "/.ssh").encode(), sshdir.encode())
+                _write_private(os.path.join(sshdir, f), raw.decode(), 0o600, 0, None)
+    return man, host
 
 
 def create_missing_rrds():

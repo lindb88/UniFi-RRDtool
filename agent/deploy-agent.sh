@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs or upgrades the agent on a remote server, from the main server
-# (Debian). It detects the remote OS and CPU, uploads the matching agent
+# (OpenBSD or Debian). It detects the remote OS and CPU, uploads the matching agent
 # over SSH, runs install-agent.sh there as root, then checks that unifi-rrd
 # can log in. With -s it also adds the server to the Servers page.
 #
@@ -66,16 +66,29 @@ if [ -n "$id" ]; then
 fi
 
 [ "$(id -u)" -eq 0 ] || die "must run as root on the main server (use su -)"
-svc=unifi-rrd
+# The main server's service user, and where its SSH key lives (the data
+# folder's .ssh: on OpenBSD the user's home is /var/empty).
+case $(uname -s) in
+OpenBSD)
+	svc=_unifirrd data=/var/db/unifi-rrd
+	as_svc() { su -s /bin/sh "$svc" -c "$*"; }
+	;;
+*)
+	svc=unifi-rrd data=/var/lib/unifi-rrd
+	as_svc() { runuser -u "$svc" -- sh -c "$*"; }
+	;;
+esac
 conf=/etc/unifi-rrd/unifi-rrd.conf
-home=$(awk -F: -v u=$svc '$1 == u { print $6 }' /etc/passwd)
-[ -n "$home" ] || die "user $svc not found: run install.sh first"
-pub=$home/.ssh/id_ed25519.pub
+id "$svc" >/dev/null 2>&1 || die "user $svc not found: run the unifi-rrd installer first"
+sshdir=$data/.ssh
+pub=$sshdir/id_ed25519.pub
 if [ ! -f "$pub" ]; then
-	install -d -o $svc -g $svc -m 0700 "$home/.ssh"
-	runuser -u $svc -- ssh-keygen -q -t ed25519 -N '' -f "$home/.ssh/id_ed25519" -C "$svc@$(hostname -s)"
+	install -d -o "$svc" -g "$svc" -m 0700 "$sshdir"
+	as_svc "ssh-keygen -q -t ed25519 -N '' -f '$sshdir/id_ed25519' -C '$svc@$(hostname -s)'"
 	echo "made an SSH key for $svc: $pub"
 fi
+sshopts="-i '$sshdir/id_ed25519' -o 'UserKnownHostsFile=$sshdir/known_hosts'"
+[ -f "$sshdir/config" ] && sshopts="$sshopts -F '$sshdir/config'"
 
 root=$(cd "$(dirname "$0")" && pwd)
 bindir=$root/build
@@ -140,8 +153,8 @@ else
 	cdest="ssh://_dashboard@$host:$port"
 fi
 echo "testing $svc's login to $cdest"
-if runuser -u $svc -- ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
-	-o ConnectTimeout=10 "$cdest" | grep -q '"agent_schema"'; then
+if as_svc "ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+	$sshopts -- '$cdest'" | grep -q '"agent_schema"'; then
 	echo "login: ok"
 else
 	die "$svc could not log in as _dashboard; see /var/log/auth.log or /var/log/authlog on $host"
