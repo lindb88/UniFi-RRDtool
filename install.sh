@@ -284,6 +284,70 @@ else
     fi
 fi
 
+say "     Other servers and electricity prices (from the Dashboard project)"
+DASHCONF=/etc/dashboard/collector.conf
+DASHSSH=/var/lib/dashboard/.ssh
+SSHDIR=$DATA/.ssh
+if [ -f "$DASHCONF" ] && ! grep -q '^MACHINE' "$CONF"; then
+    # "server <id> ssh <destination> <title>" lines; the main server itself
+    # ("local") has its own, fuller page here.
+    FOUND=$(awk '$1 == "server" && $3 == "ssh" && NF >= 4 {
+                 t = ""; for (i = 5; i <= NF; i++) t = t (t == "" ? "" : " ") $i
+                 print $2 " " $4 (t == "" ? "" : " " t) }' "$DASHCONF")
+    if [ -n "$FOUND" ]; then
+        echo "The Dashboard project polls these servers:"
+        printf '%s\n' "$FOUND" | sed 's/^/  /'
+        ask "Poll them from here instead? The Dashboard keeps running until you remove it (y/n)" "y"
+        if yes_no "$REPLY"; then
+            printf '%s\n' "$FOUND" | while read -r LINE; do
+                if valid MACHINE "$LINE"; then
+                    printf 'MACHINE = %s\n' "$LINE" >> "$CONF"
+                    echo "  added: $LINE"
+                fi
+            done
+            # The Dashboard collector's key is the one the servers accept, so
+            # nothing has to change on them.
+            if [ -f "$DASHSSH/id_ed25519" ] && [ ! -f "$SSHDIR/id_ed25519" ]; then
+                install -d -o "$USER_NAME" -g "$USER_NAME" -m 0700 "$SSHDIR"
+                for F in id_ed25519 id_ed25519.pub known_hosts config; do
+                    [ -f "$DASHSSH/$F" ] || continue
+                    case $F in
+                        config) sed "s|/var/lib/dashboard/\.ssh|$SSHDIR|g" "$DASHSSH/$F" > "$SSHDIR/$F" ;;
+                        *) cp "$DASHSSH/$F" "$SSHDIR/$F" ;;
+                    esac
+                    chown "$USER_NAME:$USER_NAME" "$SSHDIR/$F"
+                    chmod 0600 "$SSHDIR/$F"
+                done
+                echo "Copied the Dashboard collector's SSH key and known hosts to $SSHDIR."
+            elif [ ! -f "$SSHDIR/id_ed25519" ]; then
+                echo "No SSH key found: run agent/deploy-agent.sh for each server (see agent/README.md)."
+            fi
+        fi
+    fi
+elif grep -q '^MACHINE' "$CONF"; then
+    echo "Servers: $(grep -c '^MACHINE' "$CONF") in $CONF (add more with agent/deploy-agent.sh)"
+fi
+
+OLD_ZONE=$(setting ELECTRICITY_ZONE)
+if grep -q '^ELECTRICITY_ZONE' "$CONF" && [ "$RECONF" = no ]; then
+    echo "Electricity prices: ${OLD_ZONE:-not used} (run with --reconfigure to change)"
+else
+    DEF=$OLD_ZONE
+    if [ -z "$DEF" ] && [ -f "$DASHCONF" ]; then
+        DEF=$(awk '$1 == "electricity" && NF >= 3 { print $3; exit }' "$DASHCONF")
+    fi
+    while :; do
+        ask "Electricity price area for spot prices (SE1, SE2, SE3, SE4, or none)" "${DEF:-none}"
+        ZONE=$(printf '%s' "$REPLY" | tr 'a-z' 'A-Z')
+        case $ZONE in NONE|OFF|"") ZONE=""; break ;; esac
+        valid ELECTRICITY_ZONE "$ZONE" && break
+    done
+    set_setting ELECTRICITY_ZONE "$ZONE"
+    if [ -n "$ZONE" ]; then
+        echo "Saved. Price history back to November 2022 fills in over the first few hours."
+    fi
+fi
+
 say "     Internet speed (optional)"
 OLD_DOWN=$(setting INTERNET_DOWN_MBIT)
 OLD_UP=$(setting INTERNET_UP_MBIT)

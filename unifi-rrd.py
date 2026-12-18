@@ -61,9 +61,13 @@ SERVER_PAGE = 1
 SERVER_INTERFACES = ""
 SERVER_DISKS = ""
 
-# Other machines from the Dashboard project's data folder (its collector
-# already polls them with dashagent). Empty = /var/www/dashboard/data if it
-# exists; "off" = don't show other machines.
+# Other servers on the Servers page, polled over SSH with dashagent (see
+# agent/README.md). One line per server, in the order shown:
+#   MACHINE = vps1 _dashboard@vps1.example.net VPS 1
+#   MACHINE = vps2 ssh://_dashboard@vps2.example.net:4123 VPS 2
+# Without MACHINE lines, other servers are read from the old Dashboard
+# project's data folder instead: DASHBOARD_DATA, empty =
+# /var/www/dashboard/data if it exists; "off" = don't show other machines.
 DASHBOARD_DATA = ""
 
 # Latency is measured by pinging this address from this server every run.
@@ -86,6 +90,10 @@ DIRIGERA_FINGERPRINT = ""
 PROXMOX_HOST = ""
 PROXMOX_TOKEN_FILE = "/etc/unifi-rrd/proxmox.token"
 PROXMOX_FINGERPRINT = ""
+
+# Swedish electricity spot prices (elprisetjustnu.se, free, no key) for a
+# price area: SE1 (Luleå), SE2, SE3 or SE4. Empty = off.
+ELECTRICITY_ZONE = ""
 
 GRAPH_WIDTH = 800
 GRAPH_HEIGHT = 200
@@ -114,9 +122,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
-VERSION = "2.1"
+VERSION = "2.2"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1431,6 +1441,216 @@ def collect_machines():
     return out
 
 
+# ------------------------------------------------- machines over SSH --
+# Other servers, polled directly: unifi-rrd logs in over SSH as _dashboard,
+# whose key can only run dashagent (see agent/README.md), and reads its JSON
+# report: raw CPU and network counters, memory, disks, services. CPU usage
+# and network rates come from comparing two reports, so the previous one's
+# counters are kept in m-<id>.sample.json. Once an hour the agent is asked
+# for pending OS updates instead (the word "updates" reaches it through
+# SSH_ORIGINAL_COMMAND). The graphs and RRD files are the same as when the
+# Dashboard project collected this, so their history carries on.
+
+MACHINES = []                 # [(id, ssh destination, title)] from MACHINE lines
+SSH_PATH = "ssh"
+AGENT_SCHEMA = 1
+MACHINE_TIMEOUT = 30          # seconds for one report
+UPDATES_TIMEOUT = 120         # seconds for an update check
+UPDATES_EVERY = 3600          # seconds between update checks
+UPDATES_RETRY = 900           # after a failed check
+MACHINE_MAX_GAP = 1800        # longer between two reports: no rate, just a gap
+MACHINE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SSH_URL_RE = re.compile(r"^ssh://([A-Za-z0-9._-]+@)?(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9][A-Za-z0-9._-]*)(:\d{1,5})?$")
+SSH_DEST_RE = re.compile(r"^([A-Za-z0-9._-]+@)?([A-Za-z0-9][A-Za-z0-9._-]*|[0-9A-Fa-f]*:[0-9A-Fa-f:.]+)$")
+
+
+def parse_machine(val):
+    """'vps1 _dashboard@vps1.example.net VPS 1' -> (id, destination, title)."""
+    parts = val.split(None, 2)
+    if len(parts) < 2:
+        raise ValueError("MACHINE must be: <id> <ssh destination> [title], "
+                         "e.g. MACHINE = vps1 _dashboard@vps1.example.net VPS 1")
+    mid, dest = parts[0], parts[1]
+    title = parts[2].strip() if len(parts) > 2 else mid
+    if not MACHINE_ID_RE.match(mid):
+        raise ValueError(f"MACHINE id {mid!r} may only have letters, digits, - and _")
+    if dest.startswith("-") or not (SSH_URL_RE.match(dest) or SSH_DEST_RE.match(dest)):
+        raise ValueError(f"MACHINE {mid}: {dest!r} is not an SSH destination "
+                         "(user@host, a Host from ~/.ssh/config, or ssh://user@host:port)")
+    if not 1 <= len(title) <= 80 or any(ord(c) < 32 for c in title):
+        raise ValueError(f"MACHINE {mid}: the title must be 1 to 80 characters")
+    return mid, dest, title
+
+
+def _ssh(dest, word=None, timeout=MACHINE_TIMEOUT):
+    """Run the agent on `dest` over SSH and return its JSON report."""
+    cmd = [SSH_PATH, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
+    # The key, known hosts and ssh config live in the data folder's .ssh (the
+    # service user's home on Debian; on OpenBSD its home is /var/empty).
+    sshdir = os.path.join(os.path.dirname(RRD_FILE), ".ssh")
+    if os.path.exists(os.path.join(sshdir, "id_ed25519")):
+        cmd += ["-i", os.path.join(sshdir, "id_ed25519"),
+                "-o", "UserKnownHostsFile=" + os.path.join(sshdir, "known_hosts")]
+        if os.path.exists(os.path.join(sshdir, "config")):
+            cmd += ["-F", os.path.join(sshdir, "config")]
+    cmd += ["--", dest]
+    if word:
+        cmd.append(word)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"no answer within {timeout} seconds")
+    except OSError as e:
+        raise Fail(f"cannot run {SSH_PATH}: {e.strerror}")
+    if p.returncode != 0:
+        lines = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise Fail((lines[-1].strip() if lines else f"ssh exited with {p.returncode}")[:300])
+    if len(p.stdout) > MAX_BYTES:
+        raise Fail("the agent's report is too large")
+    try:
+        rep = json.loads(p.stdout)
+    except (ValueError, RecursionError):
+        raise Fail("the agent's output is not valid JSON (is the key limited to dashagent?)")
+    if not isinstance(rep, dict):
+        raise Fail("the agent's output is not a JSON object")
+    if rep.get("agent_schema") != AGENT_SCHEMA:
+        raise Fail(f"the agent uses output schema {rep.get('agent_schema')!r}, expected {AGENT_SCHEMA}; "
+                   "upgrade it with agent/deploy-agent.sh")
+    return rep
+
+
+def _agent_time(rep):
+    try:
+        return datetime.datetime.fromisoformat(str(rep.get("time")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return time.time()
+
+
+def machine_from_report(title, rep, prev):
+    """The machine dict the Servers page and its RRDs use, from one agent
+    report and the previous report's counters (or None)."""
+    t = _agent_time(rep)
+    dt = t - prev["t"] if prev else 0
+    rates_ok = prev is not None and 0 < dt <= MACHINE_MAX_GAP
+    cpu = None
+    c = rep.get("cpu") if isinstance(rep.get("cpu"), dict) else {}
+    tot, idle = cnt(c.get("total_ticks")), cnt(c.get("idle_ticks"))
+    if rates_ok and tot is not None and idle is not None and prev.get("cpu"):
+        dtot, didle = tot - prev["cpu"][0], idle - prev["cpu"][1]
+        if dtot > 0 and didle >= 0:
+            cpu = round(min(1.0, max(0.0, 1 - didle / dtot)) * 100, 1)
+    mem = rep.get("memory") if isinstance(rep.get("memory"), dict) else {}
+    used, total = cnt(mem.get("used_bytes")), cnt(mem.get("total_bytes"))
+    if used is not None and total is not None and used > total:
+        used = None
+    disks = {}
+    for d in rep.get("disks") or []:
+        if isinstance(d, dict) and d.get("mount"):
+            u, s = cnt(d.get("used_bytes")), cnt(d.get("total_bytes"))
+            disks[str(d["mount"])[:200]] = [u if u is not None and s and u <= s else None, s]
+    net, counters = {}, {}
+    prev_net = (prev or {}).get("net") or {}
+    for n in rep.get("network") or []:
+        if not (isinstance(n, dict) and n.get("interface")):
+            continue
+        ifc = str(n["interface"])[:64]
+        rx, tx = cnt(n.get("rx_bytes")), cnt(n.get("tx_bytes"))
+        counters[ifc] = [rx, tx]
+        rate = [None, None]
+        p = prev_net.get(ifc)
+        if rates_ok and p:
+            for i, (a, b) in enumerate(zip(p, (rx, tx))):
+                if a is not None and b is not None and b >= a:   # smaller: counter reset
+                    rate[i] = round((b - a) / dt)
+        net[ifc] = rate
+    services = [{"name": str(s.get("name"))[:64], "state": str(s.get("state") or "unknown")[:20]}
+                for s in rep.get("services") or [] if isinstance(s, dict) and s.get("name")]
+    osi = rep.get("os") if isinstance(rep.get("os"), dict) else {}
+    load = rep.get("load") if isinstance(rep.get("load"), list) else []
+    machine = {
+        "title": title, "host": str(rep.get("hostname") or "")[:100] or None,
+        "os": " ".join(str(x) for x in (osi.get("name"), osi.get("version")) if x)[:60] or None,
+        "error": None, "online": True, "uptime": cnt(rep.get("uptime_seconds")), "cpu": cpu,
+        "load": num(load[0], 0) if load else None,
+        "mem": [used, total], "disks": disks, "net": net, "services": services,
+        "agent_errors": [str(e)[:200] for e in rep.get("errors") or []][:10],
+    }
+    sample = {"t": t, "cpu": [tot, idle] if tot is not None and idle is not None else None, "net": counters}
+    return machine, sample
+
+
+def _updates_due(mid):
+    u = _load(_server_file(f"m-{mid}-updates.json"), {})
+    u = u if isinstance(u, dict) else {}
+    last = num(u.get("attempt")) or 0
+    wait = UPDATES_RETRY if u.get("error") else UPDATES_EVERY
+    return time.time() - last >= wait, u
+
+
+def _check_updates(mid, dest, old, commit=True):
+    now = int(time.time())
+    try:
+        rep = _ssh(dest, "updates", UPDATES_TIMEOUT)
+        u = rep.get("updates")
+        if not isinstance(u, dict):
+            raise Fail(str(rep.get("error") or "")[:200] or
+                       "this agent can't check for updates yet; upgrade it with agent/deploy-agent.sh")
+        avail, sec = cnt(u.get("available")), cnt(u.get("security"))
+        out = {"attempt": now, "checked": now, "kind": str(u.get("kind") or "")[:20],
+               "available": None if avail is None else int(avail),
+               "security": None if sec is None else int(sec), "error": None}
+    except Fail as e:
+        log.warning("machine %s: update check: %s", mid, e)
+        out = dict(old, attempt=now, error=str(e))
+    if commit:
+        _save(_server_file(f"m-{mid}-updates.json"), out)
+    return out
+
+
+def poll_machine(mid, dest, title, commit=True):
+    """(machine, sample or None). Never raises: an unreachable machine is
+    returned offline, with the reason in the log, not on the page."""
+    prev = _load(_server_file(f"m-{mid}.sample.json"), None)
+    prev = prev if isinstance(prev, dict) and isinstance(prev.get("t"), (int, float)) else None
+    try:
+        rep = _ssh(dest)
+    except Fail as e:
+        return {"title": title, "online": False, "error": str(e), "host": None, "os": None,
+                "uptime": None, "cpu": None, "load": None, "mem": [None, None], "disks": {}, "net": {},
+                "services": [], "agent_errors": []}, None
+    machine, sample = machine_from_report(title, rep, prev)
+    due, old = _updates_due(mid)
+    machine["updates"] = _check_updates(mid, dest, old, commit) if due or not commit else old
+    return machine, sample
+
+
+def collect_ssh_machines(commit=True):
+    """{id: machine} for every MACHINE, polled in parallel, and their samples."""
+    import concurrent.futures
+    out, samples = {}, {}
+    if not MACHINES:
+        return out, samples
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(MACHINES))) as pool:
+        futures = {mid: pool.submit(poll_machine, mid, dest, title, commit) for mid, dest, title in MACHINES}
+        for mid, _, _ in MACHINES:
+            out[mid], samples[mid] = futures[mid].result()
+    return out, samples
+
+
+def update_ssh_machines():
+    machines, samples = collect_ssh_machines()
+    update_machine_rrds(machines)
+    for mid, sample in samples.items():   # only after the RRD writes: no rate is lost or doubled
+        if sample:
+            _save(_server_file(f"m-{mid}.sample.json"), sample)
+    down = [f"{machines[mid]['title']}: {machines[mid]['error']}" for mid in machines
+            if not machines[mid]["online"]]
+    if down:
+        raise Fail("not reachable: " + "; ".join(down))
+    return machines
+
+
 def update_machine_rrds(machines):
     saved = _load(_server_file("machines.json"), {}).get("machines", {})
     now = time.time()
@@ -1468,8 +1688,8 @@ def machine_html(mid, m):
     used, total = m.get("mem") or (None, None)
     root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
     rec = m.get("record") or {}
-    if not m.get("online"):
-        tiles = [("Status", "Offline", (m.get("error") or "no fresh data from the Dashboard")[:120])]
+    if not m.get("online"):   # the reason is in the log and --health, not on the (maybe public) page
+        tiles = [("Status", "Offline", "not reachable at the last poll")]
     else:
         tiles = [("Uptime", fmt_uptime(m.get("uptime")) or "?",
                   f"longest {fmt_uptime(rec['seconds'])}" if rec.get("seconds") else ""),
@@ -1480,11 +1700,26 @@ def machine_html(mid, m):
                  ("Disk", f"{root[0] / root[1] * 100:.0f}%" if root and root[0] is not None and root[1] else "?",
                   f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[0] is not None and root[1] else "")]
     sub = " · ".join(x for x in (m.get("host"), m.get("os")) if x)
+    extra = []
+    if m.get("online") and m.get("services"):
+        bad = [s for s in m["services"] if s.get("state") != "running"]
+        extra.append("Services: " + (
+            f"all {len(m['services'])} running" if not bad else
+            '<span class="bad">' + html.escape(", ".join(f"{s['name']} {s['state']}" for s in bad)) + "</span>"
+            + f" ({len(m['services']) - len(bad)} of {len(m['services'])} running)"))
+    upd = m.get("updates") or {}
+    if m.get("online") and upd.get("checked"):
+        # Only whether updates are waiting, not how many or which (the page may be public).
+        waiting = (upd.get("available") or 0) > 0
+        when = datetime.datetime.fromtimestamp(upd["checked"]).strftime("%H:%M")
+        extra.append("OS updates: " + ('<span class="bad">waiting</span>' if waiting else "up to date")
+                     + f" <small>(checked {when})</small>")
     return (f'<h2 class="machine" id="m-{mid}">{html.escape(m.get("title") or mid)}'
             f'{f" <small>{html.escape(sub)}</small>" if sub else ""}</h2>'
             f'<section class="status" style="grid-template-columns: repeat({len(tiles)}, 1fr)">' + "".join(
                 f'<div><b>{html.escape(str(val))}</b><span>{html.escape(name)}</span>'
-                f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>")
+                f'<small>{html.escape(note)}</small></div>' for name, val, note in tiles) + "</section>"
+            + (f'<p class="note machine-extra">{" · ".join(extra)}</p>' if extra else ""))
 
 
 def _uptime_sources():
@@ -2262,6 +2497,406 @@ def proxmox_card_rows():
     return rows
 
 
+# ----------------------------------------------------------- electricity --
+# Swedish spot prices per price area (SE1-SE4) from elprisetjustnu.se: Nord
+# Pool day-ahead prices in SEK, free, no key, the same source the Dashboard
+# project used. Since October 2025 the market has 15-minute periods; older
+# days have hourly prices. Prices are excl. VAT, energy tax and grid fees.
+#
+# Each day's prices are fetched once (tomorrow's from about 13:00) and kept
+# in elpris/ for a few days. electricity-<zone>.rrd gets the price of every
+# 5 minutes as it happens; its history is filled in from November 2022 (the
+# oldest the service has), ELPRIS_FETCH_PER_RUN days per run, in order, so
+# like the other RRDs it continues from its last stored time. Each day's
+# cheapest and dearest hour is kept in electricity-<zone>-days.json for the
+# records. electricity-ahead.rrd holds today's and tomorrow's prices for the
+# graph of what's coming; it is rebuilt every run.
+
+ELPRIS_URL = "https://www.elprisetjustnu.se/api/v1/prices/{y:04d}/{m:02d}-{d:02d}_{zone}.json"
+ELPRIS_FIRST_DAY = datetime.date(2022, 11, 1)
+ELPRIS_FETCH_PER_RUN = 20
+ELPRIS_BUDGET = 40            # seconds of fetching history per run
+ELPRIS_KEEP_RAW = 3           # days of raw prices kept (besides today and tomorrow)
+ELPRIS_MAX_BYTES = 1 << 20
+ZONES = ("SE1", "SE2", "SE3", "SE4")
+
+
+def _sweden():
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Europe/Stockholm")
+    except Exception:   # no tz data: the server's own time zone
+        return None
+
+
+def _el_day(ts):
+    return datetime.datetime.fromtimestamp(ts, _sweden()).date()
+
+
+def _el_midnight(day):
+    tz = _sweden()
+    dt = datetime.datetime(day.year, day.month, day.day, tzinfo=tz) if tz else \
+        datetime.datetime(day.year, day.month, day.day)
+    return int(dt.timestamp())
+
+
+def _el_base():
+    return os.path.dirname(RRD_FILE)
+
+
+def _el_rrd():
+    return os.path.join(_el_base(), f"electricity-{ELECTRICITY_ZONE.lower()}.rrd")
+
+
+def _el_ahead_rrd():
+    return os.path.join(_el_base(), "electricity-ahead.rrd")
+
+
+def _el_raw(day):
+    return os.path.join(_el_base(), "elpris", f"{ELECTRICITY_ZONE}-{day.isoformat()}.json")
+
+
+def _el_days_file():
+    return os.path.join(_el_base(), f"electricity-{ELECTRICITY_ZONE.lower()}-days.json")
+
+
+def _el_status_file():
+    return os.path.join(_el_base(), "electricity-status.json")
+
+
+def fetch_price_day(day):
+    """[[start, end, öre/kWh], ...] for one Swedish day, or None while the
+    service has no prices for it (it answers 404)."""
+    url = ELPRIS_URL.format(y=day.year, m=day.month, d=day.day, zone=ELECTRICITY_ZONE)
+    req = urllib.request.Request(url, headers={"User-Agent": "unifi-rrd/" + VERSION,
+                                               "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT, context=ssl.create_default_context()) as r:
+            body = r.read(ELPRIS_MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise Fail(f"HTTP {e.code} from elprisetjustnu.se")
+    except socket.timeout:
+        raise Fail(f"elprisetjustnu.se did not answer within {TIMEOUT} seconds")
+    except (urllib.error.URLError, OSError) as e:
+        raise Fail(f"cannot reach elprisetjustnu.se: {getattr(e, 'reason', e)}")
+    if len(body) > ELPRIS_MAX_BYTES:
+        raise Fail("the answer from elprisetjustnu.se is too large")
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise Fail("elprisetjustnu.se did not answer with JSON")
+    if not isinstance(data, list):
+        raise Fail("unexpected answer from elprisetjustnu.se (no price list)")
+    points = []
+    for e in data:
+        if not isinstance(e, dict):
+            continue
+        price = num(e.get("SEK_per_kWh"), -100, 100)
+        try:
+            start = datetime.datetime.fromisoformat(str(e.get("time_start"))).timestamp()
+            end = datetime.datetime.fromisoformat(str(e.get("time_end"))).timestamp()
+        except ValueError:
+            continue
+        if price is None or not 0 < end - start <= 3600:
+            continue
+        points.append([int(start), int(end), round(price * 100, 3)])
+    if not points:
+        raise Fail(f"no usable prices for {day} in the answer from elprisetjustnu.se")
+    points.sort()
+    return points
+
+
+def price_at(points, t):
+    """The price of the period that contains time t, or None."""
+    for start, end, p in points:
+        if start <= t < end:
+            return p
+    return None
+
+
+def summarize_day(points):
+    """Average, and the cheapest and dearest hour (hourly averages, as the
+    market had until October 2025; ties go to the earlier hour)."""
+    hours = {}
+    for start, end, p in points:
+        h = start - start % 3600
+        hours.setdefault(h, []).append((p, end - start))
+    avg_h = {h: sum(p * w for p, w in v) / sum(w for _, w in v) for h, v in hours.items()}
+    order = sorted(avg_h)
+    low = min(order, key=lambda h: (avg_h[h], h))
+    high = min(order, key=lambda h: (-avg_h[h], h))
+    total = sum(end - start for start, end, _ in points)
+    return {"avg": round(sum(p * (end - start) for start, end, p in points) / total, 3),
+            "low": [low, round(avg_h[low], 3)], "high": [high, round(avg_h[high], 3)]}
+
+
+def _el_load_days():
+    d = _load(_el_days_file(), None)
+    if not isinstance(d, dict) or d.get("zone") != ELECTRICITY_ZONE or not isinstance(d.get("days"), dict):
+        if d is not None:
+            keep_aside(_el_days_file(), "it was unreadable or for another price area")
+        d = {"zone": ELECTRICITY_ZONE, "days": {}, "unpublished": []}
+    d.setdefault("unpublished", [])
+    return d
+
+
+def _el_create(path, start):
+    rra = []
+    for cf in ("AVERAGE", "MIN", "MAX"):
+        rra += [f"RRA:{cf}:0.5:1:600", f"RRA:{cf}:0.5:6:1700",
+                f"RRA:{cf}:0.5:24:1200", f"RRA:{cf}:0.5:288:2600"]   # 1 day for ~7 years
+    rrdtool("create", path, "--start", start, "--step", STEP, "--no-overwrite",
+            f"DS:price:GAUGE:{HEARTBEAT}:-100000:100000", *rra)
+
+
+def update_electricity(now=None):
+    now = time.time() if now is None else now
+    today = _el_day(now)
+    path = _el_rrd()
+    if not os.path.exists(path):
+        _el_create(path, _el_midnight(ELPRIS_FIRST_DAY) - STEP)
+    days = _el_load_days()
+    unpublished = set(days["unpublished"])
+    last = rrd_last(path)
+    end_t = int(now) // STEP * STEP
+    fetched, deadline = 0, time.monotonic() + ELPRIS_BUDGET
+    raw = {}
+
+    def get(day, required):
+        """The day's prices from the cache or fetched; None if the service
+        has none for it, LATER if this run has no time left to fetch it."""
+        nonlocal fetched
+        if day in raw:
+            return raw[day]
+        pts = _load(_el_raw(day), None)
+        if not (isinstance(pts, list) and pts):
+            if required and (fetched >= ELPRIS_FETCH_PER_RUN or time.monotonic() >= deadline):
+                return LATER
+            pts = fetch_price_day(day)
+            fetched += 1
+            if pts:
+                os.makedirs(os.path.dirname(_el_raw(day)), exist_ok=True)
+                _save(_el_raw(day), pts)
+        raw[day] = pts
+        if pts:
+            days["days"][day.isoformat()] = summarize_day(pts)
+        return pts
+
+    LATER = object()
+    values = []
+    day = max(_el_day(last), ELPRIS_FIRST_DAY)
+    while last < end_t and day <= today:
+        start, stop = _el_midnight(day), _el_midnight(day + datetime.timedelta(days=1))
+        if day.isoformat() in unpublished:
+            pts = []
+        else:
+            try:
+                pts = get(day, required=True)
+            except Fail:
+                if not values:
+                    raise
+                break       # store what we have; the rest next run
+            if pts is LATER:
+                break       # out of time this run
+            if pts is None:
+                if day < today - datetime.timedelta(days=1):   # never published: a gap
+                    unpublished.add(day.isoformat())
+                    pts = []
+                else:
+                    break   # not out yet: next run
+        t = max(last, start - start % STEP) + STEP
+        while t <= min(stop, end_t):
+            p = price_at(pts, t - STEP)
+            values.append(f"{t}:{'U' if p is None else p}")
+            t += STEP
+        last = t - STEP
+        if stop > end_t:
+            break
+        day += datetime.timedelta(days=1)
+    for i in range(0, len(values), 500):
+        rrdtool("update", path, "--", *values[i:i + 500])
+    behind = (today - _el_day(rrd_last(path))).days
+
+    # Today's and tomorrow's prices: today's is always out by now; tomorrow's
+    # from about 13:00 (looked for from 12:00, once per run until it's there).
+    today_pts = get(today, required=False)
+    tomorrow = today + datetime.timedelta(days=1)
+    hour = datetime.datetime.fromtimestamp(now, _sweden()).hour
+    tomorrow_pts = None
+    if hour >= 12 or os.path.exists(_el_raw(tomorrow)):
+        try:
+            tomorrow_pts = get(tomorrow, required=False)
+        except Fail as e:
+            log.info("electricity: tomorrow's prices: %s", e)
+    if not today_pts:
+        raise Fail(f"no prices for today ({ELECTRICITY_ZONE}) from elprisetjustnu.se yet")
+    _el_ahead(today, today_pts, tomorrow_pts)
+
+    days["unpublished"] = sorted(unpublished)
+    _save(_el_days_file(), days)
+    for f in glob.glob(os.path.join(_el_base(), "elpris", f"{ELECTRICITY_ZONE}-*.json")):
+        try:
+            d = datetime.date.fromisoformat(os.path.basename(f)[len(ELECTRICITY_ZONE) + 1:-5])
+        except ValueError:
+            continue
+        if d < today - datetime.timedelta(days=ELPRIS_KEEP_RAW):
+            os.remove(f)
+    status = {"zone": ELECTRICITY_ZONE, "time": int(now), "now": price_at(today_pts, now),
+              "today": dict(summarize_day(today_pts), day=today.isoformat()),
+              "tomorrow": dict(summarize_day(tomorrow_pts), day=tomorrow.isoformat()) if tomorrow_pts else None,
+              "records": _el_records(days, today), "behind_days": max(0, behind)}
+    _save(_el_status_file(), status)
+    return status
+
+
+def _el_records(days, today):
+    def best(items):
+        items = [(d, v) for d, v in items if isinstance(v, dict) and "low" in v]
+        if not items:
+            return None
+        low = min(items, key=lambda x: (x[1]["low"][1], x[1]["low"][0]))[1]["low"]
+        high = min(items, key=lambda x: (-x[1]["high"][1], x[1]["high"][0]))[1]["high"]
+        return {"cheapest": low, "dearest": high}
+    past = [(d, v) for d, v in days["days"].items() if d <= today.isoformat()]
+    year = [(d, v) for d, v in past if d.startswith(str(today.year))]
+    return {"year": best(year), "all": best(past), "from": min((d for d, _ in past), default=None)}
+
+
+def _el_ahead(today, today_pts, tomorrow_pts):
+    """Rebuild electricity-ahead.rrd: today's and tomorrow's prices, in
+    15-minute steps, for the graph of what's coming."""
+    pts = (today_pts or []) + (tomorrow_pts or [])
+    start = _el_midnight(today)
+    end = max(e for _, e, _ in pts)
+    path = _el_ahead_rrd()
+    tmp = path + ".new"
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(tmp)
+    rrdtool("create", tmp, "--start", start - 900, "--step", 900,
+            "DS:price:GAUGE:1800:-100000:100000", "RRA:AVERAGE:0.5:1:300")
+    vals = []
+    for t in range(start + 900, end + 1, 900):
+        p = price_at(pts, t - 900)
+        vals.append(f"{t}:{'U' if p is None else p}")
+    for i in range(0, len(vals), 500):
+        rrdtool("update", tmp, "--", *vals[i:i + 500])
+    os.replace(tmp, path)
+    _forget_info(path)
+
+
+def draw_electricity_ahead():
+    st = _load(_el_status_file(), {})
+    if not isinstance(st, dict) or not st.get("today") or not os.path.exists(_el_ahead_rrd()):
+        return
+    today = datetime.date.fromisoformat(st["today"]["day"])
+    start = _el_midnight(today)
+    end = _el_midnight(today + datetime.timedelta(days=2 if st.get("tomorrow") else 1))
+    q = _el_ahead_rrd().replace(":", "\\:")
+    out = os.path.join(WEB_DIR, "electricity-ahead.png")
+    tmp = out + ".tmp"
+    title = f"Spot price {st['zone']}, today" + (" and tomorrow" if st.get("tomorrow") else "")
+    try:
+        rrdtool("graph", tmp, "--imgformat", "PNG", "--start", start, "--end", end,
+                "--width", GRAPH_WIDTH, "--height", GRAPH_HEIGHT, "--title", title,
+                "--border", "0", "--disable-rrdtool-tag", "--font", "DEFAULT:8:DejaVu Sans Mono",
+                "--vertical-label", "öre/kWh", "--x-grid", "HOUR:1:HOUR:6:HOUR:3:0:%H",
+                *COLORS,
+                f"DEF:p={q}:price:AVERAGE", "VDEF:pa=p,AVERAGE", "VDEF:pl=p,MINIMUM", "VDEF:ph=p,MAXIMUM",
+                f"AREA:p{BLUE}50", f"LINE1.5:p{BLUE}:Spot price",
+                "GPRINT:pa:Average %.1lf", "GPRINT:pl:lowest %.1lf", "GPRINT:ph:highest %.1lf öre/kWh\\n",
+                f"VRULE:{int(time.time())}{RED}:Now",
+                "COMMENT:Excl. VAT, energy tax and grid fees. Source\\: elprisetjustnu.se\\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def electricity_graph_defs(period):
+    q = _el_rrd().replace(":", "\\:")
+    d = [f"DEF:a={q}:price:AVERAGE", f"DEF:lo={q}:price:MIN", f"DEF:hi={q}:price:MAX",
+         "VDEF:al=a,LAST", "VDEF:av=a,AVERAGE", "VDEF:mn=lo,MINIMUM", "VDEF:mx=hi,MAXIMUM",
+         "COMMENT:                  Now   Average    Lowest   Highest\\n"]
+    if period == "day":
+        d += [f"AREA:a{BLUE}50", f"LINE1.5:a{BLUE}:Spot price "]
+    else:   # the band between each interval's cheapest and dearest price
+        d += [f"LINE1:hi{ORANGE}:Highest\\n:dashes", f"LINE1:lo{GREEN}:Lowest\\n:dashes",
+              f"LINE2:a{BLUE}:Average    "]
+    d += ["GPRINT:al:%7.1lf", "GPRINT:av:%9.1lf", "GPRINT:mn:%9.1lf", "GPRINT:mx:%9.1lf öre/kWh\\n",
+          "COMMENT:Excl. VAT, energy tax and grid fees. Source\\: elprisetjustnu.se\\n"]
+    return ["--vertical-label", "öre/kWh"], d
+
+
+def _fmt_hour(ts, with_day=False):
+    dt = datetime.datetime.fromtimestamp(ts, _sweden())
+    return dt.strftime("%Y-%m-%d %H:00" if with_day else "%H:00")
+
+
+def electricity_html():
+    st = _load(_el_status_file(), None)
+    if not isinstance(st, dict) or not st.get("today"):
+        return ""
+
+    def ore(p):
+        return "?" if p is None else f"{p:.1f}"
+
+    td, tm = st["today"], st.get("tomorrow")
+    tiles = [("Now", ore(st.get("now")), "öre/kWh"),
+             ("Today", ore(td["avg"]), f"cheapest {ore(td['low'][1])} at {_fmt_hour(td['low'][0])}, "
+                                       f"dearest {ore(td['high'][1])} at {_fmt_hour(td['high'][0])}")]
+    if tm:
+        tiles.append(("Tomorrow", ore(tm["avg"]), f"cheapest {ore(tm['low'][1])} at {_fmt_hour(tm['low'][0])}, "
+                                                  f"dearest {ore(tm['high'][1])} at {_fmt_hour(tm['high'][0])}"))
+    else:
+        tiles.append(("Tomorrow", "–", "published around 13:00"))
+    out = (f'<section class="status" style="grid-template-columns: repeat({len(tiles)}, 1fr)">' + "".join(
+        f'<div><b>{html.escape(v)}</b><span>{html.escape(n)}</span><small>{html.escape(note)}</small></div>'
+        for n, v, note in tiles) + "</section>")
+    try:
+        ver = int(os.path.getmtime(os.path.join(WEB_DIR, "electricity-ahead.png")))
+        out += (f'<section><h2>Today{" and tomorrow" if tm else ""}</h2>'
+                f'<img src="electricity-ahead.png?v={ver}" alt="Spot price today'
+                f'{" and tomorrow" if tm else ""}"></section>')
+    except OSError:
+        pass
+    rec = st.get("records") or {}
+    rows = []
+    for key, label in (("year", f"This year"), ("all", "Since " + (rec.get("from") or "?"))):
+        r = rec.get(key)
+        if r:
+            rows.append(f"<tr><td>{html.escape(label)}</td>"
+                        f"<td>{ore(r['cheapest'][1])} <small>{_fmt_hour(r['cheapest'][0], True)}</small></td>"
+                        f"<td>{ore(r['dearest'][1])} <small>{_fmt_hour(r['dearest'][0], True)}</small></td></tr>")
+    note = ""
+    if st.get("behind_days"):
+        note = (f'<p class="note">Still collecting older prices: {st["behind_days"]} days left '
+                f'(about {max(1, -(-st["behind_days"] // ELPRIS_FETCH_PER_RUN)) * 5} minutes). '
+                "The records and the longer graphs fill in until then.</p>")
+    if rows:
+        out += ('<section><h2>Records <small>(hourly averages, öre/kWh)</small></h2><div class="tw"><table>'
+                '<tr><th></th><th>Cheapest hour</th><th>Dearest hour</th></tr>' + "".join(rows)
+                + "</table></div>" + note + "</section>")
+    elif note:
+        out += f"<section>{note}</section>"
+    return out
+
+
+def electricity_card_rows():
+    st = _load(_el_status_file(), {})
+    if not isinstance(st, dict) or not st.get("today"):
+        return []
+    td, tm = st["today"], st.get("tomorrow")
+    rows = [("Now", f"{st['now']:.1f} öre/kWh" if st.get("now") is not None else "?"),
+            ("Today", f"avg {td['avg']:.1f} · {td['low'][1]:.1f}–{td['high'][1]:.1f}")]
+    rows.append(("Tomorrow", f"avg {tm['avg']:.1f} · {tm['low'][1]:.1f}–{tm['high'][1]:.1f}" if tm
+                 else "after 13:00"))
+    return [(k, html.escape(v)) for k, v in rows]
+
+
+
 def _rrd_ds(path):
     """The data sources in an RRD, in the order they were added."""
     try:
@@ -2283,6 +2918,8 @@ def active_graphs():
             graphs.append(("servers-uptime", "Uptime, all servers"))
     if PROXMOX_HOST.strip():
         graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
+    if ELECTRICITY_ZONE and os.path.exists(_el_rrd()):
+        graphs.append(("electricity", f"Spot price {ELECTRICITY_ZONE}"))
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -2685,6 +3322,8 @@ def _usage_defs(q, step):
 
 
 def graph_defs(name, period="day"):
+    if name == "electricity":
+        return electricity_graph_defs(period)
     if name.startswith("pve-"):
         return pve_graph_defs(name, period)
     if name == "servers-uptime":
@@ -2968,7 +3607,7 @@ def graph_defs(name, period="day"):
 def _graph_prefix(name):
     """What the graph title starts with: the host for server graphs, nothing for
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
-    if name == "servers-uptime":
+    if name in ("servers-uptime", "electricity"):
         return ""
     if name.startswith("pve-"):
         return "Proxmox "
@@ -3020,6 +3659,11 @@ def draw_due(force):
                     draw(name, label, period, plabel, seconds)
                 except Fail as e:
                     errors.append(str(e))
+    if ELECTRICITY_ZONE:   # the "now" line moves, so every run
+        try:
+            draw_electricity_ahead()
+        except Fail as e:
+            errors.append(str(e))
     return errors
 
 
@@ -3291,6 +3935,10 @@ def overview_html(sections):
     if "proxmox" in have:
         cards.append(_card("Proxmox", _page_name("proxmox"), proxmox_card_rows()))
 
+    # Electricity
+    if "electricity" in have:
+        cards.append(_card(f"Electricity {ELECTRICITY_ZONE}", _page_name("electricity"), electricity_card_rows()))
+
     # IKEA
     if "ikea" in have:
         ik = _load(os.path.join(_ikea_dir(), "ikea-status.json"), {})
@@ -3346,9 +3994,13 @@ def write_pages(status):
     has_pve = bool(PROXMOX_HOST.strip()) and os.path.exists(_pve_file("pve-status.json"))
     if has_pve:
         sections.append(("proxmox", "Proxmox", proxmox_html(), [g for g in graphs if g[0].startswith("pve-")]))
+    has_el = bool(ELECTRICITY_ZONE) and os.path.exists(_el_status_file())
+    if has_el:
+        sections.append(("electricity", "Electricity", electricity_html(),
+                         [g for g in graphs if g[0] == "electricity"]))
     if has_ikea:
         sections.append(("ikea", "IKEA", ikea_html(), [g for g in graphs if g[0].startswith("ikea-")]))
-    for sec, on in (("ikea", has_ikea), ("proxmox", has_pve)):
+    for sec, on in (("ikea", has_ikea), ("proxmox", has_pve), ("electricity", has_el)):
         if on:
             continue
         for period, _, _, _ in PERIODS:   # turned off: remove its old pages
@@ -3468,8 +4120,10 @@ class Health:
         self.h = h if isinstance(h, dict) else {}
         self.changes = []
         self.now = int(time.time())
+        self.seen = set()
 
     def ok(self, part):
+        self.seen.add(part)
         rec = self.h.setdefault(part, {})
         if rec.get("failing"):
             self.changes.append(f"{part}: working again")
@@ -3481,6 +4135,7 @@ class Health:
         if error.lower().startswith(part.lower() + ": "):   # "flows: flows: ..." -> "flows: ..."
             error = error[len(part) + 2:]
         error = error[:500]
+        self.seen.add(part)
         rec = self.h.setdefault(part, {})
         if not rec.get("failing") or rec.get("error") != error:
             self.changes.append(f"{part}: {error}")
@@ -3492,7 +4147,10 @@ class Health:
     def failing(self):
         return sorted(p for p, r in self.h.items() if isinstance(r, dict) and r.get("failing") and p != "run")
 
-    def save(self):
+    def save(self, prune=False):
+        if prune:   # parts that no longer run (turned off, or replaced) drop out
+            for part in [p for p in self.h if p != "run" and p not in self.seen]:
+                del self.h[part]
         self.h["run"] = {"last": self.now, "failing": self.failing()}
         try:
             _save(self.path, self.h)
@@ -3545,6 +4203,9 @@ def health_report():
               (FLOWS_RRD_FILE, 4 * STEP), (APPS_RRD_FILE, 5 * STEP), (_usage_rrd(), 3 * 3600)]
     if PROXMOX_HOST.strip():
         checks.append((_pve_rrd("guests"), 3 * STEP))
+    el = _load(_el_status_file(), {}) if ELECTRICITY_ZONE else {}
+    if ELECTRICITY_ZONE and isinstance(el, dict) and el.get("behind_days") == 0:
+        checks.append((_el_rrd(), 3 * STEP))   # not while it is still filling in history
     for path, limit in checks:
         try:
             last = rrd_last(path)
@@ -3593,8 +4254,10 @@ CONFIG_KEYS = {
     "GRAPH_WIDTH": int, "GRAPH_HEIGHT": int, "POE_BUDGET": int,
     "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int, "PING_TARGET": str,
     "SERVER_PAGE": int, "SERVER_INTERFACES": str, "SERVER_DISKS": str, "DASHBOARD_DATA": str,
+    "MACHINE": list,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
+    "ELECTRICITY_ZONE": str,
 }
 
 
@@ -3607,6 +4270,16 @@ PATH_KEYS = ("API_KEY_FILE", "RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTE
 
 
 def check_setting(key, val):
+    if key == "ELECTRICITY_ZONE":
+        if val and val.upper() not in ZONES:
+            return "ELECTRICITY_ZONE must be SE1, SE2, SE3 or SE4 (or empty for off)"
+        return None
+    if key == "MACHINE":
+        try:
+            parse_machine(val)
+        except ValueError as e:
+            return str(e)
+        return None
     """The problem with one setting's value, or None if it is fine."""
     if key in INT_RANGES:
         if val is None and key == "POE_BUDGET":
@@ -3670,7 +4343,8 @@ def check_setting(key, val):
 
 
 def validate_config():
-    problems = [p for p in (check_setting(k, globals().get(k)) for k in CONFIG_KEYS) if p]
+    problems = [p for p in (check_setting(k, globals().get(k)) for k in CONFIG_KEYS
+                            if CONFIG_KEYS[k] is not list) if p]   # MACHINE lines are checked as read
     if problems:
         raise Fail(f"{CONFIG_FILE}: " + "; ".join(problems))
 
@@ -3692,6 +4366,15 @@ def load_config():
             key, val = key.strip(), val.strip().strip('"\'')
             if not sep or key not in CONFIG_KEYS:
                 raise Fail(f"{CONFIG_FILE} line {n}: unknown setting {key!r}")
+            if CONFIG_KEYS[key] is list:   # may be given more than once
+                try:
+                    m = parse_machine(val)
+                except ValueError as e:
+                    raise Fail(f"{CONFIG_FILE} line {n}: {e}")
+                if any(x[0] == m[0] for x in MACHINES):
+                    raise Fail(f"{CONFIG_FILE} line {n}: MACHINE {m[0]} is listed twice")
+                MACHINES.append(m)
+                continue
             if CONFIG_KEYS[key] is int:
                 if key == "POE_BUDGET" and val.lower() in ("", "none", "0"):
                     globals()[key] = None
@@ -3702,6 +4385,7 @@ def load_config():
                     raise Fail(f"{CONFIG_FILE} line {n}: {key} must be a number")
             globals()[key] = val
     validate_config()
+    globals()["ELECTRICITY_ZONE"] = ELECTRICITY_ZONE.strip().upper()
 
 
 def print_summary(v):
@@ -3741,12 +4425,31 @@ def print_summary(v):
               f"disks {', '.join(sv['disks']) or 'none'}, "
               f"network {', '.join(sv['net']) or 'none'}, "
               f"temperatures {', '.join(f'{k} {t:.0f}°C' for k, t in sv['temps'].items()) or 'none found'}")
-    if SERVER_PAGE:
+    if SERVER_PAGE and MACHINES:
+        ms, _ = collect_ssh_machines(commit=False)
+        for mid, m in ms.items():
+            if m["online"]:
+                u = m.get("updates") or {}
+                print(f"  {m['title']} ({mid}): {m['host']}, {m['os']}, up {fmt_uptime(m['uptime'])}, "
+                      f"memory {(m['mem'][0] or 0) / 1e9:.1f}/{(m['mem'][1] or 0) / 1e9:.1f} GB, "
+                      f"disks {', '.join(m['disks']) or 'none'}, services "
+                      f"{', '.join(s['name'] + ' ' + s['state'] for s in m['services']) or 'none'}, updates "
+                      + (f"{u.get('available')} ({u.get('security')} security)" if u.get("checked")
+                         else f"not checked ({u.get('error')})" if u.get("error") else "not checked yet")
+                      + (f"; agent reported: {'; '.join(m['agent_errors'])}" if m["agent_errors"] else ""))
+            else:
+                print(f"  {m['title']} ({mid}): NOT reachable: {m['error']}")
+    elif SERVER_PAGE:
         d = _dashboard_dir()
         ms = collect_machines() if d else {}
         print("  other machines (Dashboard): " + (
             ", ".join(f"{m['title']}{'' if m['online'] else ' (offline)'}" for m in ms.values())
             or "none besides this one" if d else "Dashboard data not found (set DASHBOARD_DATA)"))
+    if "electricity" in v:
+        el = v["electricity"]
+        print(f"  electricity {ELECTRICITY_ZONE}: " + (
+            f"now {el[0]:.1f} öre/kWh, today average {el[1]['avg']:.1f}" if el and el[0] is not None
+            else "today's prices not available" if el is None else "no price for this moment"))
     if "proxmox" in v:
         px = v["proxmox"]
         if px:
@@ -3840,6 +4543,13 @@ def main():
                 except Fail as e:
                     v["proxmox"] = None
                     print("warning: Proxmox: " + str(e), file=sys.stderr)
+            if ELECTRICITY_ZONE:
+                try:
+                    pts = fetch_price_day(_el_day(time.time()))
+                    v["electricity"] = (price_at(pts, time.time()), summarize_day(pts)) if pts else None
+                except Fail as e:
+                    v["electricity"] = None
+                    print("warning: electricity: " + str(e), file=sys.stderr)
             if DIRIGERA_HUB.strip():
                 try:
                     ik = collect_ikea()
@@ -3924,10 +4634,14 @@ def run(graphs_only, health):
                 step(health, "overview", save_network_now, v, flows)
         if SERVER_PAGE:
             step(health, "server", lambda: update_server_rrds(collect_server()))
-            if _dashboard_dir():
+            if MACHINES:
+                step(health, "machines", update_ssh_machines)
+            elif _dashboard_dir():
                 step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))
         if PROXMOX_HOST.strip():
             step(health, "Proxmox", lambda: update_proxmox_rrds(collect_proxmox()))
+        if ELECTRICITY_ZONE:
+            step(health, "electricity", update_electricity)
         if DIRIGERA_HUB.strip():
             step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
 
@@ -3939,7 +4653,7 @@ def run(graphs_only, health):
             raise Fail(f"{len(errors)} graph(s) failed; first: {errors[0]}")
     step(health, "graphs", graphs_part)
     step(health, "pages", write_pages, status)
-    health.save()
+    health.save(prune=not graphs_only)
     for line in health.changes:   # cron mails this; only changes, not every 5 minutes
         print("unifi-rrd: " + line, file=sys.stderr)
     return 1 if health.failing() else 0

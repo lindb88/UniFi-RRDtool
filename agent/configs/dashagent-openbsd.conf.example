@@ -1,0 +1,19 @@
+# Dashboard agent config for OpenBSD - /etc/dashagent.conf
+# Lines are "keyword value". Everything after # is ignored.
+
+# Services to watch: service <rc.d name> [display name]
+# Use the names rcctl knows (check with: rcctl check <name>).
+service sshd
+service smtpd
+service ntpd
+service cron
+
+# Disks: by default every local filesystem except tmpfs/mfs. OpenBSD's
+# default install has many partitions; list the ones you care about here to
+# show only those.
+#disk /
+#disk /var
+#disk /home
+
+# Network: by default every interface except lo, enc, pflog and pfsync.
+#interface vio0

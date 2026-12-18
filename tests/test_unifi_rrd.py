@@ -962,6 +962,17 @@ class HealthTests(Base):
         h2.ok("flows")
         self.assertEqual(h2.changes, ["flows: working again"])
 
+    def test_parts_that_no_longer_run_drop_out(self):
+        h = self.m.Health()
+        h.ok("Dashboard machines")
+        h.ok("graphs")
+        h.save()
+        h = self.m.Health()
+        h.ok("machines")
+        h.ok("graphs")
+        h.save(prune=True)
+        self.assertEqual(sorted(self.m.Health().h), ["graphs", "machines", "run"])
+
     def test_unexpected_errors_are_caught_and_recorded(self):
         h = self.m.Health()
         self.assertIsNone(self.m.step(h, "odd", lambda: {}["missing"]))
@@ -1031,6 +1042,52 @@ class InstallerTests(unittest.TestCase):
                              "# keep\nCONSOLE = https://old\nTITLE = New \\\\ & <b>\nPOE_BUDGET = 60\n"
                              "INTERNET_UP_MBIT = 250\n")
             self.assertEqual(os.stat(conf).st_mode & 0o777, 0o640)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_dashboard_migration(self):
+        """The installer step that takes over the Dashboard project's servers,
+        SSH key and price area, run against a copy of its files."""
+        tmp = tempfile.mkdtemp()
+        try:
+            dash, data = os.path.join(tmp, "dash"), os.path.join(tmp, "data")
+            os.makedirs(os.path.join(dash, ".ssh"))
+            os.makedirs(data)
+            with open(os.path.join(dash, "collector.conf"), "w") as fh:
+                fh.write("server main local Main server\n"
+                         "server vps1 ssh ssh://_dashboard@wraith.example:4123 VPS 1\n"
+                         "#server old ssh _dashboard@old.example Old\n"
+                         "server bad ssh -oProxyCommand=evil Bad\n"
+                         "electricity se1 SE1 Electricity\n")
+            for f, text in (("id_ed25519", "KEY\n"), ("id_ed25519.pub", "ssh-ed25519 AAAA x\n"),
+                            ("config", "Host w\n  IdentityFile /var/lib/dashboard/.ssh/id_ed25519\n")):
+                with open(os.path.join(dash, ".ssh", f), "w") as fh:
+                    fh.write(text)
+            conf = os.path.join(tmp, "c.conf")
+            with open(conf, "w") as fh:
+                fh.write("TITLE = Hemma\n")
+            src = read(os.path.join(ROOT, "install.sh"))
+            helpers = src[src.index("say()  {"):src.index("RECONF=no")]
+            blk = src[src.index('say "     Other servers and electricity'):src.index('say "     Internet speed')]
+            blk = blk.replace("/etc/dashboard/collector.conf", os.path.join(dash, "collector.conf")) \
+                     .replace("DASHSSH=/var/lib/dashboard/.ssh", "DASHSSH=" + os.path.join(dash, ".ssh"))
+            me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
+            env = dict(os.environ, CONF=conf, ETC=tmp, DATA=data, USER_NAME=me, NEWBIN=SCRIPT, RECONF="no")
+            r = subprocess.run(["sh", "-c", "set -eu\n" + helpers + blk], input="y\n\n", text=True,
+                               capture_output=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(read(conf), "TITLE = Hemma\n"
+                                         "MACHINE = vps1 ssh://_dashboard@wraith.example:4123 VPS 1\n"
+                                         "ELECTRICITY_ZONE = SE1\n")
+            ssh = os.path.join(data, ".ssh")
+            self.assertEqual(read(os.path.join(ssh, "id_ed25519")), "KEY\n")
+            self.assertEqual(os.stat(os.path.join(ssh, "id_ed25519")).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(ssh).st_mode & 0o777, 0o700)
+            self.assertIn(f"IdentityFile {ssh}/id_ed25519", read(os.path.join(ssh, "config")))
+            r = subprocess.run(["sh", "-c", "set -eu\n" + helpers + blk], input="", text=True,
+                               capture_output=True, env=env)
+            self.assertIn("Servers: 1", r.stdout)                    # a second run asks nothing
+            self.assertEqual(read(conf).count("MACHINE"), 1)
         finally:
             shutil.rmtree(tmp)
 
@@ -1280,6 +1337,359 @@ class ProxmoxHttpTests(Base):
         self.m.PROXMOX_FINGERPRINT = ""
         with self.assertRaisesRegex(self.m.Fail, "PROXMOX_FINGERPRINT is not set"):
             self.m.pve_get("/api2/json/version", PVE_TOKEN)
+
+
+# -------------------------------------------------------- electricity --
+
+def fake_prices(m, day):
+    """A day's prices as elprisetjustnu.se would give them: hourly before
+    October 2025, 15-minute periods after; öre = 10 + hour (+ day of month / 10)."""
+    start, stop = m._el_midnight(day), m._el_midnight(day + datetime.timedelta(days=1))
+    step = 900 if day >= datetime.date(2025, 10, 1) else 3600
+    out = []
+    for t in range(start, stop, step):
+        hour = datetime.datetime.fromtimestamp(t, m._sweden()).hour
+        out.append([t, t + step, round(10 + hour + day.day / 10, 3)])
+    return out
+
+
+class ElectricityTests(Base):
+    def setUp(self):
+        super().setUp()
+        m = self.m
+        m.ELECTRICITY_ZONE = "SE1"
+        self.now = m._el_midnight(datetime.date(2026, 12, 18)) + 16 * 3600 + 7 * 60   # 16:07
+        self.today = datetime.date(2026, 12, 18)
+        m.ELPRIS_FIRST_DAY = self.today - datetime.timedelta(days=45)
+        self.fetched = []
+        self.missing = set()
+        self.published_until = self.today + datetime.timedelta(days=1)
+
+        def fetch(day):
+            self.fetched.append(day)
+            if day in self.missing or day > self.published_until:
+                return None
+            return fake_prices(m, day)
+        m.fetch_price_day = fetch
+
+    def run_at(self, t):
+        with mock.patch.object(self.m, "time", Clock(t)):
+            return self.m.update_electricity(now=t)
+
+    def rows(self):
+        return super().rows(self.m._el_rrd())
+
+    def test_backfill_in_order_then_live(self):
+        st = self.run_at(self.now)
+        self.assertEqual(len([d for d in self.fetched if d < self.today]), self.m.ELPRIS_FETCH_PER_RUN)
+        self.assertGreater(st["behind_days"], 0)
+        for _ in range(3):
+            st = self.run_at(self.now)
+        self.assertEqual(st["behind_days"], 0)
+        rows = self.rows()
+        ts = [r["t"] for r in rows]
+        self.assertEqual(ts, sorted(set(ts)))                       # in order, no duplicates
+        self.assertEqual(ts[0], self.m._el_midnight(self.m.ELPRIS_FIRST_DAY) + 300)
+        self.assertEqual(ts[-1], self.now // 300 * 300)
+        self.assertEqual(len(ts), (ts[-1] - ts[0]) // 300 + 1)       # no missing times
+        self.assertNotIn("U", {r["v"]["price"] for r in rows})       # and no day skipped
+        # 16:05-16:10 today costs 10 + 16 + 18/10 öre
+        self.assertEqual(float(rows[-1]["v"]["price"]), 27.8)
+        self.assertEqual(st["now"], 27.8)
+        n = len(self.fetched)
+        self.run_at(self.now + 600)                                  # live: nothing to fetch again
+        self.assertEqual(len(self.fetched), n)
+        self.assertEqual(self.rows()[-1]["t"], (self.now + 600) // 300 * 300)
+
+    def test_old_hourly_and_dst_days(self):
+        self.m.ELPRIS_FIRST_DAY = datetime.date(2025, 3, 29)       # DST starts 30 March
+        self.now = self.m._el_midnight(datetime.date(2025, 4, 1)) + 3600
+        self.today = datetime.date(2025, 4, 1)
+        self.run_at(self.now)
+        rows = self.rows()
+        start = self.m._el_midnight(datetime.date(2025, 3, 30))
+        dst_day = [r for r in rows if start < r["t"] <= self.m._el_midnight(datetime.date(2025, 3, 31))]
+        self.assertEqual(len(dst_day), 23 * 12)                      # a 23-hour day
+        self.assertNotIn("U", [r["v"]["price"] for r in dst_day])
+
+    def test_unpublished_past_day_is_a_gap(self):
+        gap = self.m.ELPRIS_FIRST_DAY + datetime.timedelta(days=3)
+        self.missing.add(gap)
+        for _ in range(4):
+            self.run_at(self.now)
+        rows = self.rows()
+        s, e = self.m._el_midnight(gap), self.m._el_midnight(gap + datetime.timedelta(days=1))
+        self.assertEqual({r["v"]["price"] for r in rows if s < r["t"] <= e}, {"U"})
+        self.assertEqual(rows[-1]["t"], self.now // 300 * 300)       # and it carried on
+
+    def test_failed_write_is_retried_without_duplicates(self):
+        self.run_at(self.now)
+        last = self.m.rrd_last(self.m._el_rrd())
+        os.environ["FAKE_RRD_FAIL"] = "electricity-se1"
+        with self.assertRaises(self.m.Fail):
+            self.run_at(self.now)
+        del os.environ["FAKE_RRD_FAIL"]
+        self.assertEqual(self.m.rrd_last(self.m._el_rrd()), last)
+        for _ in range(3):
+            self.run_at(self.now)
+        ts = [r["t"] for r in self.rows()]
+        self.assertEqual(len(ts), len(set(ts)))
+
+    def test_tomorrow_only_after_noon(self):
+        tomorrow = self.today + datetime.timedelta(days=1)
+        morning = self.m._el_midnight(self.today) + 9 * 3600
+        self.m.ELPRIS_FIRST_DAY = self.today
+        st = self.run_at(morning)
+        self.assertNotIn(tomorrow, self.fetched)
+        self.assertIsNone(st["tomorrow"])
+        self.published_until = self.today                            # not out at 12:30 yet
+        st = self.run_at(morning + 3.5 * 3600)
+        self.assertIn(tomorrow, self.fetched)
+        self.assertIsNone(st["tomorrow"])
+        self.published_until = tomorrow
+        st = self.run_at(morning + 4.5 * 3600)
+        self.assertEqual(st["tomorrow"]["day"], tomorrow.isoformat())
+        self.assertTrue(os.path.exists(self.m._el_ahead_rrd()))
+
+    def test_today_missing_is_an_error_but_history_is_kept(self):
+        self.published_until = self.today - datetime.timedelta(days=1)
+        self.m.ELPRIS_FIRST_DAY = self.today - datetime.timedelta(days=3)
+        with self.assertRaisesRegex(self.m.Fail, "no prices for today"):
+            self.run_at(self.now)
+        self.assertEqual(self.m.rrd_last(self.m._el_rrd()), self.m._el_midnight(self.today))
+
+    def test_records_and_summary(self):
+        pts = [[0, 900, 5.0], [900, 1800, 7.0], [3600, 7200, 6.0], [7200, 10800, 6.0]]
+        d = self.m.summarize_day(pts)
+        self.assertEqual(d["low"], [0, 6.0])                         # hourly average 6.0, earlier hour wins
+        self.assertEqual(d["high"], [0, 6.0])
+        for _ in range(4):
+            st = self.run_at(self.now)
+        rec = st["records"]
+        first = self.m.ELPRIS_FIRST_DAY
+        self.assertEqual(rec["from"], first.isoformat())
+        # cheapest: 1 December at 00 (10 + 0 + 0.1); dearest: 30 November at 23 (10 + 23 + 3.0)
+        self.assertEqual(rec["all"]["cheapest"][1], 10.1)
+        self.assertEqual(self.m._fmt_hour(rec["all"]["cheapest"][0], True), "2026-12-01 00:00")
+        self.assertEqual(rec["all"]["dearest"][1], 36.0)
+        self.assertEqual(self.m._fmt_hour(rec["all"]["dearest"][0], True), "2026-11-30 23:00")
+        self.assertEqual(rec["year"], rec["all"])
+
+    def test_old_raw_files_are_removed(self):
+        for _ in range(4):
+            self.run_at(self.now)
+        left = sorted(os.listdir(os.path.join(self.data, "elpris")))
+        self.assertEqual(len(left), self.m.ELPRIS_KEEP_RAW + 2)       # a few days back, today, tomorrow
+
+    def test_page_card_and_graph(self):
+        for _ in range(4):
+            self.run_at(self.now)
+        self.m.write_pages("Updated now")
+        page = read(os.path.join(self.web, "electricity.html"))
+        self.assertIn("öre/kWh", page)
+        self.assertIn("Cheapest hour", page)
+        self.assertIn("electricity-day.png", page)
+        self.assertIn("Electricity SE1", read(os.path.join(self.web, "index.html")))
+        self.assertIn(("electricity", "Spot price SE1"), self.m.active_graphs())
+        for period, *_ in self.m.PERIODS:
+            self.assertEqual(check_graph(self.m.graph_defs("electricity", period)[1]), [])
+        self.m.draw_electricity_ahead()
+        self.assertTrue(os.path.exists(os.path.join(self.web, "electricity-ahead.png")))
+
+    def test_zone_setting(self):
+        self.assertIsNone(self.m.check_setting("ELECTRICITY_ZONE", "se1"))
+        self.assertIsNone(self.m.check_setting("ELECTRICITY_ZONE", ""))
+        self.assertIsNotNone(self.m.check_setting("ELECTRICITY_ZONE", "SE5"))
+
+
+# --------------------------------------------------- machines over SSH --
+
+AGENT_REPORT = {
+    "agent_schema": 1, "agent_version": "0.9.2", "time": "2026-12-18T15:00:00Z", "hostname": "wraith",
+    "os": {"name": "Debian GNU/Linux", "version": "13", "kernel": "6.12"}, "arch": "amd64",
+    "uptime_seconds": 86400, "load": [0.5, 0.4, 0.3],
+    "cpu": {"count": 2, "total_ticks": 10000, "idle_ticks": 9000},
+    "memory": {"total_bytes": 4e9, "used_bytes": 1e9}, "swap": {"total_bytes": 0, "used_bytes": 0},
+    "disks": [{"mount": "/", "fstype": "ext4", "total_bytes": 100e9, "used_bytes": 25e9}],
+    "network": [{"interface": "eth0", "rx_bytes": 1000000, "tx_bytes": 500000}],
+    "services": [{"name": "sshd", "state": "running"}, {"name": "apache2", "state": "stopped"}],
+    "errors": []}
+
+
+class MachineTests(Base):
+    def run_machines(self):
+        time.sleep(1.05)          # RRDs take one update per second; real runs are 5 minutes apart
+        return self.m.update_ssh_machines()
+
+    def setUp(self):
+        super().setUp()
+        self.ssh_log = os.path.join(self.tmp, "ssh.log")
+        self.reports = os.path.join(self.tmp, "reports")
+        os.makedirs(self.reports)
+        ssh = os.path.join(self.bin, "ssh")
+        with open(ssh, "w") as fh:
+            fh.write(f"""#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift; dest=$1; word=${{2:-}}
+echo "$dest $word" >> {self.ssh_log}
+f={self.reports}/$(echo "$dest" | tr -c 'A-Za-z0-9\n' _)$word.json
+[ -f "$f.err" ] && {{ cat "$f.err" >&2; exit 255; }}
+cat "$f"
+""")
+        os.chmod(ssh, 0o755)
+        self.m.MACHINES = [("vps1", "_dashboard@wraith.example", "VPS 1"),
+                           ("vps2", "ssh://_dashboard@reaper.example:4123", "VPS 2 <b>")]
+        self.m.SERVER_PAGE = 1
+        self.report("_dashboard@wraith.example", AGENT_REPORT)
+        self.report("ssh://_dashboard@reaper.example:4123", dict(AGENT_REPORT, hostname="reaper"))
+        upd = {"agent_schema": 1, "time": "2026-12-18T15:00:00Z",
+               "updates": {"kind": "apt", "available": 3, "security": 1, "items": ["openssl"]}}
+        self.report("_dashboard@wraith.example", upd, "updates")
+        self.report("ssh://_dashboard@reaper.example:4123", upd, "updates")
+
+    def path(self, dest, word=""):
+        return os.path.join(self.reports, re.sub(r"[^A-Za-z0-9]", "_", dest) + word + ".json")
+
+    def report(self, dest, rep, word=""):
+        with open(self.path(dest, word), "w") as fh:
+            json.dump(rep, fh)
+
+    def calls(self):
+        try:
+            return read(self.ssh_log).split("\n")[:-1]
+        except FileNotFoundError:
+            return []
+
+    def advance(self, dest, seconds, ticks, idle, rx):
+        rep = dict(AGENT_REPORT, time=(datetime.datetime(2026, 12, 18, 15, tzinfo=datetime.timezone.utc)
+                                       + datetime.timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
+                   cpu={"count": 2, "total_ticks": ticks, "idle_ticks": idle},
+                   network=[{"interface": "eth0", "rx_bytes": rx, "tx_bytes": 500000}])
+        self.report(dest, rep)
+
+    def test_parse_machine(self):
+        pm = self.m.parse_machine
+        self.assertEqual(pm("vps1 _dashboard@vps1.example.net VPS 1"),
+                         ("vps1", "_dashboard@vps1.example.net", "VPS 1"))
+        self.assertEqual(pm("vps2 ssh://_dashboard@[fd00::2]:4123")[2], "vps2")
+        self.assertEqual(pm("box mybox")[1], "mybox")
+        for bad in ("vps1", "v/1 host", "vps1 -oProxyCommand=x", "vps1 host;rm", "vps1 a@b@c",
+                    "vps1 host " + "x" * 81):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    pm(bad)
+
+    def test_config_lines(self):
+        conf = os.path.join(self.tmp, "c.conf")
+        with open(conf, "w") as fh:
+            fh.write("MACHINE = vps1 _dashboard@a.example VPS 1\nMACHINE = vps2 b.example\n")
+        self.m.CONFIG_FILE = conf
+        self.m.MACHINES = []
+        self.m.load_config()
+        self.assertEqual([x[0] for x in self.m.MACHINES], ["vps1", "vps2"])
+        with open(conf, "a") as fh:
+            fh.write("MACHINE = vps1 c.example\n")
+        self.m.MACHINES = []
+        with self.assertRaisesRegex(self.m.Fail, "listed twice"):
+            self.m.load_config()
+
+    def test_rates_need_two_reports_and_are_saved_after_the_write(self):
+        dest = "_dashboard@wraith.example"
+        ms = self.run_machines()
+        self.assertIsNone(ms["vps1"]["cpu"])                         # first report: nothing to compare
+        self.assertEqual(ms["vps1"]["net"]["eth0"], [None, None])
+        self.advance(dest, 300, 10000 + 1000, 9000 + 750, 1000000 + 300000)
+        ms = self.run_machines()
+        self.assertEqual(ms["vps1"]["cpu"], 25.0)
+        self.assertEqual(ms["vps1"]["net"]["eth0"][0], 1000)        # 300000 bytes in 300 s
+        rows = self.rows(self.m._server_file("m-vps1-cpu.rrd"))
+        self.assertEqual(float(rows[-1]["v"]["cpu"]), 25.0)
+
+    def test_failed_write_keeps_the_old_counters(self):
+        dest = "_dashboard@wraith.example"
+        self.run_machines()
+        self.advance(dest, 300, 11000, 9750, 1300000)
+        os.environ["FAKE_RRD_FAIL"] = "m-vps1-cpu"
+        with self.assertRaises(self.m.Fail):
+            self.run_machines()
+        del os.environ["FAKE_RRD_FAIL"]
+        saved = self.m._load(self.m._server_file("m-vps1.sample.json"), {})
+        self.assertEqual(saved["cpu"], [10000, 9000])                # still the first report's
+        self.advance(dest, 600, 12000, 10000, 1600000)
+        ms = self.run_machines()
+        self.assertEqual(ms["vps1"]["cpu"], 50.0)                    # from the first report (75 from the lost one)
+
+    def test_counter_reset_and_long_gap(self):
+        dest = "_dashboard@wraith.example"
+        self.run_machines()
+        self.advance(dest, 300, 500, 400, 10)                        # rebooted: counters restarted
+        ms = self.run_machines()
+        self.assertIsNone(ms["vps1"]["cpu"])
+        self.assertEqual(ms["vps1"]["net"]["eth0"][0], None)
+        self.advance(dest, 300 + 7200, 1500, 900, 20)                # two hours later
+        ms = self.run_machines()
+        self.assertIsNone(ms["vps1"]["cpu"])
+
+    def test_unreachable_machine(self):
+        with open(self.path("ssh://_dashboard@reaper.example:4123") + ".err", "w") as fh:
+            fh.write("ssh: connect to host reaper.example port 4123: Connection refused\n")
+        with self.assertRaisesRegex(self.m.Fail, "VPS 2 <b>: ssh: connect to host"):
+            self.run_machines()
+        saved = self.m._load(self.m._server_file("machines.json"), {})
+        self.assertFalse(saved["machines"]["vps2"]["online"])
+        self.assertTrue(saved["machines"]["vps1"]["online"])         # the other one still stored
+        html_ = self.m.machine_html("vps2", saved["machines"]["vps2"])
+        self.assertNotIn("4123", html_)                              # no details on the page
+        self.assertIn("VPS 2 &lt;b&gt;", html_)
+
+    def test_bad_agent_output(self):
+        for content, msg in (("not json", "not valid JSON"), ('{"agent_schema": 2}', "schema 2"),
+                             ("[1]", "not a JSON object")):
+            with open(self.path("_dashboard@wraith.example"), "w") as fh:
+                fh.write(content)
+            with self.subTest(content=content):
+                with self.assertRaisesRegex(self.m.Fail, msg):
+                    self.m._ssh("_dashboard@wraith.example")
+
+    def test_update_checks_hourly_and_only_a_yes_no_on_the_page(self):
+        self.run_machines()
+        self.run_machines()
+        upd = [c for c in self.calls() if c.endswith(" updates")]
+        self.assertEqual(len(upd), 2)                                # once per machine, not every run
+        saved = self.m._load(self.m._server_file("machines.json"), {})
+        m1 = saved["machines"]["vps1"]
+        self.assertEqual(m1["updates"]["available"], 3)
+        h = self.m.machine_html("vps1", m1)
+        self.assertIn("OS updates: <span class=\"bad\">waiting</span>", h)
+        self.assertNotIn("openssl", h)
+        self.assertIn("apache2 stopped", h)
+        u = self.m._load(self.m._server_file("m-vps1-updates.json"), {})
+        u["attempt"] -= 3601
+        self.m._save(self.m._server_file("m-vps1-updates.json"), u)
+        self.run_machines()
+        self.assertEqual(len([c for c in self.calls() if c.endswith(" updates")]), 3)
+
+    def test_old_agent_without_update_support(self):
+        self.report("_dashboard@wraith.example", AGENT_REPORT, "updates")   # ignores the word
+        ms = self.run_machines()
+        self.assertIn("upgrade it", ms["vps1"]["updates"]["error"])
+
+    def test_check_writes_nothing(self):
+        before = set(os.listdir(self.data))
+        self.m.collect_ssh_machines(commit=False)
+        self.assertEqual(set(os.listdir(self.data)), before)
+
+    def test_graphs_and_history_names_are_unchanged(self):
+        dest = "_dashboard@wraith.example"
+        self.run_machines()
+        self.advance(dest, 300, 11000, 9750, 1300000)
+        self.run_machines()
+        for kind in ("uptime", "cpu", "mem", "disk", "net"):
+            self.assertTrue(os.path.exists(self.m._server_file(f"m-vps1-{kind}.rrd")), kind)
+        names = [n for n, _ in self.m.machine_graphs() if n != "__html__"]
+        self.assertIn("m-vps1-net", names)
+        for n in names:
+            self.assertEqual(check_graph(self.m.graph_defs(n, "day")[1]), [], n)
 
 
 # ------------------------------------------------ graph definitions --

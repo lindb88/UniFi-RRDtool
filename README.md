@@ -183,24 +183,97 @@ automatically; to choose, set `SERVER_INTERFACES` (e.g. `eth0 wg0`) or
 `SERVER_DISKS` (e.g. `/ /home`) in `/etc/unifi-rrd/unifi-rrd.conf`. Set
 `SERVER_PAGE = 0` to turn the page off.
 
-### Other machines, from the Dashboard
+### Other servers, over SSH
 
-If the [Dashboard](https://github.com/lindb88/Dashboard) project runs on the
-same server, the page becomes **Servers** and also shows every other machine
-its collector polls with `dashagent` (over SSH): a status box with uptime
-(and the longest), CPU and load, memory and disk, and graphs for uptime,
-CPU, memory, disk space and network traffic. The script only reads the
-Dashboard's files (`/var/www/dashboard/data/index.json` and
-`servers/<id>.json`); nothing new runs on the other machines. This machine
-is not shown twice, and a machine whose file is more than 10 minutes old is
-shown as offline. Temperatures are only shown for this machine (dashagent
-doesn't report them), and other machines' CPU and network are the
-Dashboard's 30-second readings, taken every 5 minutes. Set `DASHBOARD_DATA`
-to another folder, or to `off`.
+The page becomes **Servers** when you add other machines. Each one runs
+`dashagent`, a small agent (in `agent/`, from the old Dashboard project)
+behind a locked-down `_dashboard` login whose SSH key can only run the
+agent. Every 5 minutes unifi-rrd logs in, reads the agent's report and
+shows a status box with uptime (and the longest), CPU and load, memory and
+disk, a line with the services the agent watches and whether OS updates are
+waiting, and graphs for uptime, CPU, memory, disk space and network
+traffic. CPU use and network rates are averages over the 5 minutes between
+two reports. OS updates are checked once an hour (`apt-get -s` on Debian,
+`syspatch -c` on OpenBSD); the page only says whether updates are waiting,
+not how many or which (`--check` shows the numbers). A server that can't be
+reached is shown as offline; the reason is in the log and `--health`, not
+on the page.
+
+Add a server with the agent's deploy script (it installs the agent there,
+sets up the `_dashboard` login and adds the line for you), see
+[`agent/README.md`](agent/README.md):
+
+```
+agent/build.sh
+agent/deploy-agent.sh -p 4123 -s vps1 -t "VPS 1" thunder@wraith.lindb.net
+```
+
+or add a line by hand to `/etc/unifi-rrd/unifi-rrd.conf`, one per server,
+in the order shown:
+
+```
+MACHINE = vps1 ssh://_dashboard@wraith.lindb.net:4123 VPS 1
+MACHINE = vps2 _dashboard@reaper.lindb.net VPS 2
+```
+
+The SSH key, known hosts and an optional ssh `config` are in
+`/var/lib/unifi-rrd/.ssh/` (`/var/db/unifi-rrd/.ssh/` on OpenBSD).
+Temperatures are only shown for this machine (dashagent doesn't report
+them).
 
 With more than one machine, the Servers page starts with **Uptime, all
 servers**: one line per machine with its uptime now, its longest in the
 period shown and its longest ever recorded.
+
+## Electricity prices (optional)
+
+An **Electricity** page with the Swedish spot price for your price area
+(SE1 to SE4) from [elprisetjustnu.se](https://www.elprisetjustnu.se/) (Nord
+Pool day-ahead prices, free, no key), in öre/kWh, excl. VAT, energy tax and
+grid fees:
+
+- **Now**, **Today** (average, cheapest and dearest hour) and **Tomorrow**
+  (published around 13:00)
+- **Today and tomorrow**: the prices in 15-minute steps, with a line at the
+  current time
+- **Records**: the cheapest and dearest hour this year and since November
+  2022 (hourly averages, as the market had until October 2025)
+- The usual **day, month, quarter and year** graphs; the longer ones show
+  each interval's lowest, average and highest price
+
+Set it with `install.sh --reconfigure` or `ELECTRICITY_ZONE = SE1`. On the
+first runs the history back to November 2022 (the oldest the service has)
+is fetched 20 days per run, so the longer graphs and the records fill in
+over about three hours. Each day is fetched once; the raw prices are kept
+for a few days in `elpris/`, each day's cheapest and dearest hour in
+`electricity-se1-days.json`.
+
+## Moving from the Dashboard project
+
+`install.sh` takes over from the [Dashboard](https://github.com/lindb88/Dashboard)
+project when it finds `/etc/dashboard/collector.conf`: it adds a `MACHINE`
+line for every `server ... ssh ...` line, copies the Dashboard collector's
+SSH key and known hosts (the servers already accept that key, so nothing
+changes on them) and offers its electricity price area. The graphs and
+their history carry on: the RRD files are the same as when the Dashboard's
+files were read. Both run side by side until you remove the Dashboard.
+
+When the Servers and Electricity pages work (check with
+`runuser -u unifi-rrd -- unifi-rrd.py --check`), remove the Dashboard, as
+root:
+
+```
+systemctl disable --now dashcollector
+rm /etc/systemd/system/dashcollector.service
+systemctl daemon-reload
+a2dissite dashboard && systemctl reload apache2     # if its site was enabled
+rm -r /var/www/dashboard /etc/dashboard
+rm /usr/local/bin/dashcollector /usr/local/bin/dashagent /etc/dashagent.conf
+userdel -r dashboard                                # and /var/lib/dashboard with it
+```
+
+The agents on the other servers, and their `_dashboard` logins, stay: this
+project uses them.
 
 ## Proxmox VE (optional)
 
@@ -399,6 +472,7 @@ pairing times out, check that your network's MTU is 1500.
 | `unifi-rrd.py` | `/usr/local/bin/unifi-rrd.py` |
 | `unifi-rrd.cron` | `/etc/cron.d/unifi-rrd` |
 | `apache-unifi-rrd.conf` | `/etc/apache2/conf-available/unifi-rrd.conf` |
+| `agent/` | built with `agent/build.sh`, installed on other servers by `agent/deploy-agent.sh` |
 | `tests/` | (not installed) |
 
 ## License

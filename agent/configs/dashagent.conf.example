@@ -1,0 +1,18 @@
+# Dashboard agent config - /etc/dashagent.conf
+# Lines are "keyword value". Everything after # is ignored.
+
+# Services to watch: service <unit> [display name]
+# Use the unit name systemctl knows (check with: systemctl is-active <unit>).
+# On Debian the SSH daemon's unit is "ssh". A misspelled unit shows as stopped.
+service ssh sshd
+service apache2
+service cron
+
+# Disks: by default every real filesystem is shown (ext4, xfs, btrfs, zfs...).
+# List mount points here to show only those instead.
+#disk /
+#disk /srv
+
+# Network: by default every interface except loopback and container/VM
+# bridges. List interfaces here to show only those instead.
+#interface eno1
