@@ -95,6 +95,11 @@ PROXMOX_FINGERPRINT = ""
 # price area: SE1 (Luleå), SE2, SE3 or SE4. Empty = off.
 ELECTRICITY_ZONE = ""
 
+# The web address the pages are served at, e.g. status.lindb.net (used by
+# the installers for the web server config, and shown by --check). Empty =
+# http://<this server>/router/.
+SITE_NAME = ""
+
 GRAPH_WIDTH = 800
 GRAPH_HEIGHT = 200
 
@@ -127,7 +132,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.3"
+VERSION = "2.4"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -4266,7 +4271,7 @@ CONFIG_KEYS = {
     "MACHINE": list,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
-    "ELECTRICITY_ZONE": str,
+    "ELECTRICITY_ZONE": str, "SITE_NAME": str,
 }
 
 
@@ -4279,6 +4284,11 @@ PATH_KEYS = ("API_KEY_FILE", "RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTE
 
 
 def check_setting(key, val):
+    if key == "SITE_NAME":
+        if val and not (re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$", val)
+                        and len(val) <= 253):
+            return "SITE_NAME must be a host name like status.lindb.net (or empty)"
+        return None
     if key == "ELECTRICITY_ZONE":
         if val and val.upper() not in ZONES:
             return "ELECTRICITY_ZONE must be SE1, SE2, SE3 or SE4 (or empty for off)"
@@ -4398,6 +4408,8 @@ def load_config():
 
 
 def print_summary(v):
+    if SITE_NAME:
+        print(f"  pages: https://{SITE_NAME}/ (or http://)")
     f = v.get("flows_last_5min")
     apps = v.get("apps_last_5min_mb")
     na = "not available (see the warning above)"

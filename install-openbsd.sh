@@ -412,33 +412,115 @@ MAILTO=root
 EOF
 echo "Installed the cron job for $USER_NAME"
 
-LOCATION='	location "/router" { block return 301 "$REQUEST_SCHEME://$HTTP_HOST/router/" }
+# --- web address ----------------------------------------------------------
+OLD_SITE=$(setting SITE_NAME)
+if grep -q '^SITE_NAME' "$CONF" && [ "$RECONF" = no ]; then
+    SITE=$OLD_SITE
+    echo "Web address: ${SITE:-http://this-server/$URL_PATH/} (run with --reconfigure to change)"
+else
+    while :; do
+        ask "Web address for the pages (a host name like status.lindb.net, or none for http://this-server/$URL_PATH/)" "${OLD_SITE:-none}"
+        SITE=$REPLY
+        case $SITE in none|NONE|"") SITE=""; break ;; esac
+        valid SITE_NAME "$SITE" && break
+    done
+    set_setting SITE_NAME "$SITE"
+fi
+
+if [ -n "$SITE" ]; then
+    # The pages at the site's root. The web folder only holds pages and
+    # graphs (the data is in /var/db/unifi-rrd); hide files being written.
+    SERVE='	root "/unifi-rrd"
+	directory index "index.html"
+	location "*.tmp" { block return 404 }'
+    ACME_LOC='	location "/.well-known/acme-challenge/*" {
+		root "/acme"
+		request strip 2
+	}'
+else
+    SERVE='	location "/router" { block return 301 "$REQUEST_SCHEME://$HTTP_HOST/router/" }
 	location "/router/*" {
 		root "/unifi-rrd"
 		request strip 1
 	}'
+fi
+
+write_httpd() { # write_httpd with-tls(yes|no)
+    {
+        echo "# /etc/httpd.conf, written by unifi-rrd's install-openbsd.sh. Edit freely;"
+        echo "# the installer never changes this file once it exists."
+        echo
+        if [ -n "$SITE" ]; then
+            printf 'server "%s" {\n\tlisten on * port 80\n%s\n%s\n}\n' "$SITE" "$ACME_LOC" "$SERVE"
+            if [ "$1" = yes ]; then
+                printf '\nserver "%s" {\n\tlisten on * tls port 443\n\ttls {\n' "$SITE"
+                printf '\t\tcertificate "/etc/ssl/%s.fullchain.pem"\n' "$SITE"
+                printf '\t\tkey "/etc/ssl/private/%s.key"\n\t}\n' "$SITE"
+                printf '%s\n}\n' "$SERVE"
+            fi
+        else
+            printf 'server "default" {\n\tlisten on * port 80\n%s\n}\n' "$SERVE"
+        fi
+    } > "$HTTPD_CONF.new"
+    httpd -n -f "$HTTPD_CONF.new" >/dev/null || { rm -f "$HTTPD_CONF.new"; die "the new httpd.conf does not pass httpd -n"; }
+    mv "$HTTPD_CONF.new" "$HTTPD_CONF"
+}
 
 if [ ! -e "$HTTPD_CONF" ]; then
-    cat > "$HTTPD_CONF" <<EOF
-# /etc/httpd.conf, written by unifi-rrd's install-openbsd.sh. Edit freely;
-# the installer never changes this file once it exists.
-
-server "default" {
-	listen on * port 80
-$LOCATION
-}
-EOF
-    httpd -n -f "$HTTPD_CONF" >/dev/null || die "the new $HTTPD_CONF does not pass httpd -n"
+    write_httpd no
     rcctl enable httpd
     rcctl restart httpd >/dev/null
     echo "Wrote $HTTPD_CONF and started httpd"
+    if [ -n "$SITE" ]; then
+        echo
+        echo "HTTPS needs a certificate. acme-client can get a free one from Let's Encrypt:"
+        echo "$SITE must point at this server and port 80 must reach it from the internet."
+        echo "(Behind Cloudflare's proxy: set the DNS record to 'DNS only' while it runs,"
+        echo "or answer n and use Cloudflare's own certificate; see the README.)"
+        ask "Get a certificate for $SITE now? (y/n)" "y"
+        if yes_no "$REPLY"; then
+            if ! grep -q "^domain $SITE " /etc/acme-client.conf 2>/dev/null; then
+                grep -q '^authority letsencrypt ' /etc/acme-client.conf 2>/dev/null || cat >> /etc/acme-client.conf <<ACME
+authority letsencrypt {
+	api url "https://acme-v02.api.letsencrypt.org/directory"
+	account key "/etc/acme/letsencrypt-privkey.pem"
+}
+ACME
+                cat >> /etc/acme-client.conf <<ACME
+
+domain $SITE {
+	domain key "/etc/ssl/private/$SITE.key"
+	domain full chain certificate "/etc/ssl/$SITE.fullchain.pem"
+	sign with letsencrypt
+}
+ACME
+                acme-client -n >/dev/null || die "/etc/acme-client.conf does not pass acme-client -n"
+            fi
+            install -d -m 755 /var/www/acme
+            if acme-client -v "$SITE"; then
+                write_httpd yes
+                rcctl reload httpd >/dev/null
+                # renew when due; acme-client exits 0 only when it got a new one
+                if ! crontab -l 2>/dev/null | grep -q "acme-client $SITE"; then
+                    (crontab -l 2>/dev/null; echo "~ ~ * * * acme-client $SITE && rcctl reload httpd") | crontab -
+                fi
+                echo "HTTPS is on: https://$SITE/ (renewed automatically by root's crontab)"
+            else
+                echo "No certificate yet (see above); the pages are on http://$SITE/ meanwhile."
+                echo "Try again later with: acme-client -v $SITE, then run install-openbsd.sh --reconfigure"
+            fi
+        fi
+    fi
 elif grep -q '"/unifi-rrd"' "$HTTPD_CONF"; then
     echo "Keeping your $HTTPD_CONF (it already serves the pages)"
 else
-    echo "Keeping your $HTTPD_CONF unchanged. To serve the pages, add these"
-    echo "lines inside the server block you want, then run: rcctl reload httpd"
+    echo "Keeping your $HTTPD_CONF unchanged. To serve the pages, add this, then run: rcctl reload httpd"
     echo
-    printf '%s\n' "$LOCATION"
+    if [ -n "$SITE" ]; then
+        printf 'server "%s" {\n\tlisten on * port 80\n%s\n%s\n}\n' "$SITE" "$ACME_LOC" "$SERVE"
+    else
+        printf '%s\n' "$SERVE"
+    fi
 fi
 
 say "6/6  First run and health check"
@@ -447,9 +529,14 @@ as_user "$BIN --health" || true
 
 IP=$(ifconfig egress 2>/dev/null | awk '$1 == "inet" { print $2; exit }')
 say "Done."
-echo "Open:  http://${IP:-this-server}/$URL_PATH/"
+if [ -n "$SITE" ]; then
+    if [ -f "/etc/ssl/$SITE.fullchain.pem" ]; then echo "Open:  https://$SITE/"; else echo "Open:  http://$SITE/"; fi
+    echo "On the LAN also: http://${IP:-this-server}/"
+else
+    echo "Open:  http://${IP:-this-server}/$URL_PATH/"
+fi
 echo
 echo "The graphs update every 5 minutes. Bandwidth needs two runs (10 minutes)"
-echo "before it shows anything. httpd has no address filter: to keep the pages"
-echo "on your LAN, block port 80 from outside in pf.conf. Check everything with:"
+echo "before it shows anything. httpd has no address filter: the pages are"
+echo "public if ports 80/443 reach this server from the internet. Check everything with:"
 echo "  doas -u $USER_NAME $BIN --health"

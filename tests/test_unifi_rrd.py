@@ -1091,6 +1091,34 @@ class InstallerTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
 
+    def test_openbsd_httpd_config_for_a_site(self):
+        src = read(os.path.join(ROOT, "install-openbsd.sh"))
+        blk = src[src.index('if [ -n "$SITE" ]; then\n    # The pages'):src.index('if [ ! -e "$HTTPD_CONF" ]')]
+        tmp = tempfile.mkdtemp()
+        try:
+            conf = os.path.join(tmp, "httpd.conf")
+            script = (f'set -eu\nURL_PATH=router\nHTTPD_CONF={conf}\nhttpd() {{ :; }}\n'
+                      'die() { echo "$*"; exit 1; }\n' + blk + 'write_httpd "$1"\n')
+            subprocess.run(["sh", "-c", script, "sh", "yes"], check=True, env=dict(os.environ, SITE="status.lindb.net"))
+            c = read(conf)
+            self.assertEqual(c.count('server "status.lindb.net"'), 2)
+            self.assertIn("listen on * tls port 443", c)
+            self.assertIn('root "/acme"', c)                                  # acme-client's challenges
+            self.assertIn('certificate "/etc/ssl/status.lindb.net.fullchain.pem"', c)
+            self.assertEqual(c.count('root "/unifi-rrd"'), 2)
+            self.assertEqual(c.count("{"), c.count("}"))
+            subprocess.run(["sh", "-c", script, "sh", "no"], check=True, env=dict(os.environ, SITE=""))
+            self.assertIn('location "/router/*"', read(conf))                 # no site: as before
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_site_name_setting(self):
+        m = load_module()
+        self.assertIsNone(m.check_setting("SITE_NAME", "status.lindb.net"))
+        self.assertIsNone(m.check_setting("SITE_NAME", ""))
+        for bad in ("status lindb.net", "https://status.lindb.net", "-a.net", "localhost", 'x.net" {'):
+            self.assertIsNotNone(m.check_setting("SITE_NAME", bad), bad)
+
     def test_python_syntax(self):
         r = subprocess.run([sys.executable, "-m", "py_compile", SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)

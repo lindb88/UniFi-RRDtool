@@ -174,23 +174,59 @@ doas UniFi-RRDtool/agent/deploy-agent.sh -s ghost -t ghost thunder@ghost.lan
 The id after `-s` must be the old server's short host name (the one
 `--import` printed), so it continues the history.
 
-**The address.** The pages are now served by httpd on the OpenBSD box.
-To keep `https://lindb.net/router/`, either point lindb.net (or the
-Cloudflare origin) at the OpenBSD box, or let the old server's Apache pass
-`/router/` on to it:
+**The address: status.lindb.net.** The installer asks for the web address
+(`SITE_NAME`). With one, httpd serves the pages at the site's root
+(`https://status.lindb.net/`), and the installer offers a free Let's
+Encrypt certificate with OpenBSD's `acme-client`, renewed by root's
+crontab. On the LAN the pages are also at `http://<the box's address>/`.
+For that to work from outside:
+
+1. **DNS**: an A record `status` in the lindb.net zone, pointing at your
+   public address.
+2. **Port forwarding** in UniFi (*Settings > Security > Port Forwarding*,
+   or *Firewall & Security* in newer versions): TCP 80 and 443 to the
+   OpenBSD box.
+3. **Cloudflare** (lindb.net is behind it): either keep the record
+   *DNS only* (grey cloud) and use the Let's Encrypt certificate, or
+   proxy it (orange cloud). If you proxy it, set the record to *DNS only*
+   while `acme-client` gets the first certificate, and set SSL/TLS to
+   *Full (strict)*. Or skip `acme-client` and install a Cloudflare
+   *Origin certificate* in the same two files
+   (`/etc/ssl/status.lindb.net.fullchain.pem`,
+   `/etc/ssl/private/status.lindb.net.key`), with the TLS block from
+   `/etc/httpd.conf`'s example below.
+
+Old links to `lindb.net/router/` can go on to the new address from
+ghost's Apache, in the site that serves lindb.net:
 
 ```
-a2enmod proxy proxy_http
-# in the site that serves lindb.net, replacing the old /router alias:
-ProxyPass        /router/ http://OPENBSD-BOX/router/
-ProxyPassReverse /router/ http://OPENBSD-BOX/router/
-apache2ctl configtest && systemctl reload apache2
+Redirect permanent /router/ https://status.lindb.net/
 ```
+
+The installer writes `/etc/httpd.conf` only when there is none. If you
+already have one, it prints the `server` block to add. The TLS block it
+writes with a certificate:
+
+```
+server "status.lindb.net" {
+	listen on * tls port 443
+	tls {
+		certificate "/etc/ssl/status.lindb.net.fullchain.pem"
+		key "/etc/ssl/private/status.lindb.net.key"
+	}
+	root "/unifi-rrd"
+	directory index "index.html"
+	location "*.tmp" { block return 404 }
+}
+```
+
+To set or change the address later: `install-openbsd.sh --reconfigure`
+(an existing `/etc/httpd.conf` is not changed; edit it and run
+`rcctl reload httpd`).
 
 When everything works, remove the old installation's files on the old
 server (`/var/lib/unifi-rrd`, `/var/www/unifi-rrd`, `/etc/unifi-rrd`,
-`/usr/local/bin/unifi-rrd.py`, and `a2disconf unifi-rrd` unless you use its
-Apache settings for the proxy).
+`/usr/local/bin/unifi-rrd.py`, and `a2disconf unifi-rrd`).
 
 ## Checking that it works
 
