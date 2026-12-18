@@ -1,6 +1,7 @@
 # UniFi-RRDtool
 
-rrdtool graphs for a UniFi gateway, served by Apache on Debian 13.
+rrdtool graphs for a UniFi gateway, served by Apache on Debian 13 or by
+httpd on OpenBSD.
 
 One standalone Python script, run from cron every 5 minutes, reads the
 gateway through the UniFi Network API, stores the values in an RRD file and
@@ -63,6 +64,60 @@ The Apache config allows only private (LAN) addresses; edit
 fill in as data arrives: the bandwidth line needs two runs (10 minutes)
 before it shows anything.
 
+## Install on OpenBSD
+
+On the OpenBSD server, as root (`su -` or `doas -s`):
+
+```
+pkg_add git
+git clone https://github.com/lindb88/UniFi-RRDtool.git
+sh UniFi-RRDtool/install-openbsd.sh
+```
+
+It asks the same three things as `install.sh`, then installs rrdtool,
+python3 and the DejaVu fonts with `pkg_add`, creates the `_unifirrd` user,
+keeps the data in `/var/db/unifi-rrd` and the pages in
+`/var/www/htdocs/unifi-rrd`, puts the cron job in `_unifirrd`'s crontab
+(`crontab -u _unifirrd -l`) and adds a `server "router.home.arpa"` block to
+`/etc/httpd.conf`, then enables and reloads httpd. Use another name with
+`SITE_NAME=router.example.lan sh install-openbsd.sh`, and add the name to
+your local DNS or `/etc/hosts`. Settings are in the same place as on
+Debian, `/etc/unifi-rrd/unifi-rrd.conf`; `--reconfigure` works the same.
+
+httpd has no address filter like Apache's `Require ip`, so keep the site on
+the LAN with pf. For example, in `/etc/pf.conf`:
+
+```
+block in proto tcp to port 80
+pass in proto tcp from { 10/8 172.16/12 192.168/16 } to port 80
+```
+
+then `pfctl -f /etc/pf.conf`.
+
+### Moving from Debian
+
+On the old Debian server, as root, from the cloned folder (after a
+`git pull`):
+
+```
+sh export-data.sh                        # writes unifi-rrd-export.tgz
+scp unifi-rrd-export.tgz you@openbsd-host:
+```
+
+Then on OpenBSD:
+
+```
+sh UniFi-RRDtool/install-openbsd.sh --import ~you/unifi-rrd-export.tgz
+rm ~you/unifi-rrd-export.tgz             # it holds your API key
+```
+
+The RRD files travel as XML (`rrdtool dump`/`restore`), so the history
+moves even between CPUs or rrdtool versions; the settings and API key come
+along, with the paths changed for OpenBSD. Stop the Debian cron job
+(`rm /etc/cron.d/unifi-rrd`) once the new graphs look right, so the two
+don't both poll the console. Run the import soon after the export: the gap
+in between shows as a gap in the graphs.
+
 ## How it works
 
 - **Data**: one call to the integration API for the sites and clients, and
@@ -107,6 +162,9 @@ before it shows anything.
 | File | Installed as |
 | --- | --- |
 | `install.sh` | (run once; not installed) |
+| `install-openbsd.sh` | (run once on OpenBSD; not installed) |
+| `export-data.sh` | (run on the old server when moving; not installed) |
+| `openbsd-httpd.conf` | a block in `/etc/httpd.conf` (OpenBSD) |
 | `unifi-rrd.py` | `/usr/local/bin/unifi-rrd.py` |
 | `unifi-rrd.cron` | `/etc/cron.d/unifi-rrd` |
 | `apache-unifi-rrd.conf` | `/etc/apache2/conf-available/unifi-rrd.conf` |
