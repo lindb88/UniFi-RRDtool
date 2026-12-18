@@ -6,7 +6,7 @@
 #   sh /path/to/UniFi-RRDtool/install.sh
 #
 # Safe to run again to upgrade. Kept as they are: the settings, the API key,
-# the DIRIGERA token, all collected data (RRD files) and the Apache config.
+# the DIRIGERA and Proxmox tokens, all collected data (RRD files) and the Apache config.
 # Run with --reconfigure to enter the settings again.
 #
 # The new unifi-rrd.py is only put in place after it has passed the
@@ -89,7 +89,7 @@ install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$DATA" "$WEB"
 install -d -m 750 -o root -g "$USER_NAME" "$ETC"
 # Files a manual run as root left behind would stop the cron job: give them back.
 find "$DATA" "$WEB" -xdev ! -user "$USER_NAME" -exec chown -h "$USER_NAME:$USER_NAME" {} + 2>/dev/null || true
-for f in "$CONF" "$KEY" "$ETC/dirigera.token"; do
+for f in "$CONF" "$KEY" "$ETC/dirigera.token" "$ETC/proxmox.token"; do
     [ -e "$f" ] && chown root:"$USER_NAME" "$f" && chmod 640 "$f"
 done
 # The new version waits here until it has passed the test in step 4.
@@ -195,6 +195,92 @@ else
     elif [ "$PAIR" = yes ]; then
         UNIFI_RRD_CONF=$CONF "$NEWBIN" --pair-dirigera "$HUB" ||
             echo "Pairing did not work. Try again later with: $BIN --pair-dirigera $HUB"
+    fi
+fi
+
+say "     Proxmox VE (optional, read-only)"
+OLD_PVE=$(setting PROXMOX_HOST)
+if grep -q '^PROXMOX_HOST' "$CONF" && [ "$RECONF" = no ]; then
+    echo "Keeping: ${OLD_PVE:-not used} (run with --reconfigure to change)"
+else
+    while :; do
+        ask "Proxmox server address (e.g. 192.168.1.20), or Enter to skip" "$OLD_PVE"
+        PVE=$REPLY
+        [ -z "$PVE" ] && break
+        valid PROXMOX_HOST "$PVE" && break
+    done
+    TRIED=$PVE
+    if [ -n "$PVE" ]; then
+        H=${PVE#https://}
+        H=${H%/}
+        case $H in
+            \[*\]:*) ;;
+            \[*\]) H="$H:8006" ;;
+            *:*:*) H="[$H]:8006" ;;
+            *:*) ;;
+            *) H="$H:8006" ;;
+        esac
+        PVE_URL="https://$H"
+        echo "Getting the Proxmox server's certificate fingerprint..."
+        if PFP=$("$NEWBIN" --fingerprint "$PVE_URL") && valid PROXMOX_FINGERPRINT "$PFP"; then
+            echo "  $PFP"
+            echo "  (Proxmox shows it under <node> > System > Certificates)"
+            ask "Is $PVE_URL your Proxmox server? (y/n)" "y"
+            yes_no "$REPLY" || PVE=""
+        else
+            echo "Could not reach $PVE_URL."
+            PVE=""
+        fi
+    fi
+    if [ -n "$PVE" ]; then
+        NEWTOK=yes
+        if [ -s "$ETC/proxmox.token" ]; then
+            ask "Keep the Proxmox token already saved? (y/n)" "y"
+            yes_no "$REPLY" && NEWTOK=no
+        fi
+        if [ "$NEWTOK" = yes ]; then
+            echo
+            echo "Make a read-only API token. On the Proxmox server, as root:"
+            echo "  pveum user add unifi-rrd@pve --comment 'rrd graphs, read-only'"
+            echo "  pveum acl modify / --users unifi-rrd@pve --roles PVEAuditor"
+            echo "  pveum user token add unifi-rrd@pve graphs --privsep 0"
+            echo "Then paste it as:  unifi-rrd@pve!graphs=<the value the last command showed>"
+            printf 'Token (not shown): '
+            stty -echo 2>/dev/null || true
+            read -r TOK || true
+            stty echo 2>/dev/null || true
+            echo
+            TOK=$(printf '%s' "$TOK" | tr -d ' \t\r')
+            case $TOK in
+                *[!A-Za-z0-9@!=._-]*) TOK="" ;;
+                *@*!*=*) ;;
+                *) TOK="" ;;
+            esac
+            if [ -n "$TOK" ]; then
+                printf '%s\n' "$TOK" > "$ETC/proxmox.token.new"
+                chown root:"$USER_NAME" "$ETC/proxmox.token.new"
+                chmod 640 "$ETC/proxmox.token.new"
+                mv "$ETC/proxmox.token.new" "$ETC/proxmox.token"
+            else
+                echo "That does not look like a token (user@realm!tokenid=secret)."
+                PVE=""
+            fi
+        fi
+    fi
+    if [ -n "$PVE" ]; then
+        set_setting PROXMOX_HOST "$PVE"
+        set_setting PROXMOX_FINGERPRINT "$PFP"
+        set_setting PROXMOX_TOKEN_FILE "$ETC/proxmox.token"
+        echo "Saved. The test below shows whether the token works."
+    else
+        grep -q '^PROXMOX_HOST' "$CONF" || set_setting PROXMOX_HOST ""
+        if [ -z "$TRIED" ]; then
+            echo "Skipped."
+        elif [ -n "$OLD_PVE" ]; then
+            echo "The Proxmox settings were not changed."
+        else
+            echo "Proxmox is not set up; run install.sh --reconfigure to try again."
+        fi
     fi
 fi
 

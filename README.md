@@ -202,6 +202,58 @@ With more than one machine, the Servers page starts with **Uptime, all
 servers**: one line per machine with its uptime now, its longest in the
 period shown and its longest ever recorded.
 
+## Proxmox VE (optional)
+
+A **Proxmox** page with the Proxmox server (or every node of a cluster) and
+its virtual machines and containers. Read-only: it uses an API token that
+can only look.
+
+At the top: tables of the hosts (CPU, memory, root disk, uptime), the
+guests (ID, name, VM or container, host, running or not, CPU, memory,
+uptime) and the storage (used, in red from 90%). Then the graphs:
+
+- **Host CPU**, **Host memory** (used, with the installed memory dashed) and
+  **Host network** (in and out) per host
+- **Guests running**: how many guests run, and how many are stopped
+- **Guest CPU** (in cores, stacked), **Guest memory**, **Guest network**
+  (download + upload) and **Guest disk I/O** (read + write), one colour per
+  guest, with total GB for the period
+- **Storage**: % used per storage
+
+A guest that's been deleted drops out of a graph's legend once it's older
+than the period shown; its history stays. Templates are left out. The
+overview page gets a Proxmox card with each host, how many guests run, and
+any storage that is over 90% full.
+
+**Set up:** run `install.sh --reconfigure` (or upgrade with `install.sh`:
+it asks about Proxmox once). It asks for the server's address, shows its
+certificate fingerprint to compare with Proxmox (*node > System >
+Certificates*), and asks for an API token. Make the token on the Proxmox
+server, as root:
+
+```
+pveum user add unifi-rrd@pve --comment 'rrd graphs, read-only'
+pveum acl modify / --users unifi-rrd@pve --roles PVEAuditor
+pveum user token add unifi-rrd@pve graphs --privsep 0
+```
+
+`PVEAuditor` is Proxmox's read-only role. With `--privsep 0` the token has
+exactly the user's rights, so it can read but never change anything. Paste
+the token as `unifi-rrd@pve!graphs=<value>`. It is saved in
+`/etc/unifi-rrd/proxmox.token`, readable only by root and the service user.
+
+Settings: `PROXMOX_HOST` (port 8006 unless you give one),
+`PROXMOX_TOKEN_FILE` and `PROXMOX_FINGERPRINT`. If your Proxmox uses a
+certificate from a public CA (Let's Encrypt via ACME), its fingerprint
+changes at every renewal: set `PROXMOX_FINGERPRINT = system` to check it
+the normal way instead. Empty `PROXMOX_HOST` turns the section off and
+removes its pages.
+
+Data: one call to `/cluster/resources` per run for every host, guest and
+storage, plus one `/nodes/<node>/rrddata` call per host for its network
+traffic (Proxmox's own one-minute averages). Both are part of Proxmox's
+documented API. Kept in `pve-*.rrd` next to the other RRDs.
+
 ## IKEA DIRIGERA (optional)
 
 If you have an IKEA DIRIGERA hub, the dashboard can also show your IKEA

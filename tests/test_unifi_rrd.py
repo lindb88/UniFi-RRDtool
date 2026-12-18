@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import re
 import os
 import shutil
 import socket
@@ -1036,6 +1037,359 @@ class InstallerTests(unittest.TestCase):
     def test_python_syntax(self):
         r = subprocess.run([sys.executable, "-m", "py_compile", SCRIPT], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
+
+
+# ------------------------------------------------------------ Proxmox --
+
+PVE_TOKEN = "unifi-rrd@pve!graphs=11111111-2222-3333-4444-555555555555"
+
+
+def pve_resources(t=0, guest_status="running", extra=()):
+    return [
+        {"type": "node", "node": "pve", "status": "online", "cpu": 0.25, "maxcpu": 8,
+         "mem": 16e9, "maxmem": 64e9, "disk": 10e9, "maxdisk": 100e9, "uptime": 86400},
+        {"type": "qemu", "vmid": 100, "name": "ha", "node": "pve", "status": guest_status,
+         "cpu": 0.5, "maxcpu": 2, "mem": 2e9, "maxmem": 4e9, "netin": 1000 + t, "netout": 500 + t,
+         "diskread": 10 + t, "diskwrite": 20 + t, "uptime": 100},
+        {"type": "lxc", "vmid": 101, "name": "<script>x</script>", "node": "pve", "status": "stopped",
+         "cpu": 0, "maxcpu": 1, "mem": 0, "maxmem": 5e8},
+        {"type": "qemu", "vmid": 9000, "name": "template", "node": "pve", "status": "stopped", "template": 1},
+        {"type": "storage", "storage": "local", "node": "pve", "status": "available",
+         "disk": 50e9, "maxdisk": 100e9, "shared": 0},
+        {"type": "storage", "storage": "nas", "node": "pve", "status": "available",
+         "disk": 1e12, "maxdisk": 4e12, "shared": 1},
+        {"type": "storage", "storage": "nas", "node": "pve2", "status": "available",
+         "disk": 1e12, "maxdisk": 4e12, "shared": 1},
+        *extra]
+
+
+class ProxmoxTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.token = os.path.join(self.tmp, "proxmox.token")
+        with open(self.token, "w") as fh:
+            fh.write(PVE_TOKEN + "\n")
+        self.m.PROXMOX_HOST = "192.168.1.20"
+        self.m.PROXMOX_TOKEN_FILE = self.token
+        self.m.PROXMOX_FINGERPRINT = "AB" * 32
+        self.answers = {"/api2/json/cluster/resources": pve_resources()}
+        self.calls = []
+
+        def fake_get(path, token):
+            self.calls.append((path, token))
+            base = path.split("?")[0]
+            a = self.answers.get(base)
+            if a is None:
+                now = int(time.time())
+                a = [{"time": now - 120, "netin": 1000.0, "netout": 250.0}, {"time": now - 60}]
+            if isinstance(a, Exception):
+                raise a
+            return json.loads(json.dumps(a))
+        self.m.pve_get = fake_get
+
+    def test_base_address(self):
+        for host, url in (("192.168.1.20", "https://192.168.1.20:8006"),
+                          ("https://pve.lan:8443/", "https://pve.lan:8443"),
+                          ("fd00::20", "https://[fd00::20]:8006"),
+                          ("[fd00::20]:8006", "https://[fd00::20]:8006")):
+            self.m.PROXMOX_HOST = host
+            self.assertEqual(self.m._pve_base(), url)
+
+    def test_collect(self):
+        px = self.m.collect_proxmox()
+        self.assertTrue(all(t == PVE_TOKEN for _, t in self.calls))
+        self.assertEqual([n["name"] for n in px["nodes"]], ["pve"])
+        self.assertEqual([g["vmid"] for g in px["guests"]], [100, 101])      # template left out
+        self.assertEqual((px["running"], px["stopped"]), (1, 1))
+        m = px["metrics"]
+        self.assertEqual(m["cpu"]["g100"], 1.0)                              # half of 2 cores
+        self.assertEqual(m["cpu"]["g101"], 0.0)
+        self.assertIsNone(m["netin"]["g101"])                                # stopped: no counter
+        self.assertEqual(m["netin"]["g100"], 1000)
+        node = px["nodes"][0]["ds"]
+        self.assertEqual(m["node-cpu"][node], 25.0)
+        self.assertEqual((m["node-netin"][node], m["node-netout"][node]), (1000.0, 250.0))
+        self.assertEqual(sorted(s["name"] for s in px["storage"]), ["local (pve)", "nas"])  # shared once
+        self.assertEqual(sorted(round(v) for v in m["storage"].values()), [25, 50])
+
+    def test_bad_values_are_unknown(self):
+        self.answers["/api2/json/cluster/resources"] = [
+            {"type": "node", "node": "pve", "status": "online", "cpu": "nan", "mem": 9e9, "maxmem": 8e9},
+            {"type": "qemu", "vmid": "abc", "status": "running"},
+            {"type": "qemu", "vmid": 5, "status": "running", "cpu": 7, "maxcpu": 2, "netin": -1},
+            "junk"]
+        px = self.m.collect_proxmox()
+        node = px["nodes"][0]["ds"]
+        self.assertIsNone(px["metrics"]["node-cpu"][node])
+        self.assertIsNone(px["metrics"]["node-mem"][node])                   # used > installed
+        self.assertEqual([g["vmid"] for g in px["guests"]], [5])
+        self.assertIsNone(px["metrics"]["cpu"]["g5"])
+        self.assertIsNone(px["metrics"]["netin"]["g5"])
+
+    def test_stale_node_network_is_a_gap(self):
+        self.answers["/api2/json/nodes/pve/rrddata"] = [{"time": int(time.time()) - 3600, "netin": 5.0,
+                                                         "netout": 5.0}]
+        px = self.m.collect_proxmox()
+        self.assertEqual(px["nodes"][0]["net"], [None, None])
+
+    def test_node_network_failure_does_not_stop_the_rest(self):
+        self.answers["/api2/json/nodes/pve/rrddata"] = self.m.Fail("HTTP 500")
+        px = self.m.collect_proxmox()
+        self.assertEqual(px["running"], 1)
+
+    def test_no_nodes_means_no_permission(self):
+        self.answers["/api2/json/cluster/resources"] = []
+        with self.assertRaisesRegex(self.m.Fail, "PVEAuditor"):
+            self.m.collect_proxmox()
+
+    def test_token_file_is_checked_and_never_shown(self):
+        with open(self.token, "w") as fh:
+            fh.write("not-a-token-secret-value\n")
+        with self.assertRaises(self.m.Fail) as cm:
+            self.m.collect_proxmox()
+        self.assertNotIn("secret-value", str(cm.exception))
+
+    def store(self, t=0, **kw):
+        self.answers["/api2/json/cluster/resources"] = pve_resources(t, **kw)
+        self.m.update_proxmox_rrds(self.m.collect_proxmox())
+
+    def test_storage_and_restart(self):
+        self.store(0)
+        time.sleep(1.1)
+        self.store(5000)
+        rows = self.rows(self.m._pve_rrd("netin"))
+        self.assertEqual([r["v"]["g100"] for r in rows], ["1000", "6000"])
+        self.assertEqual(self.rows(self.m._pve_rrd("guests"))[-1]["v"], {"running": "1", "stopped": "1"})
+        time.sleep(1.1)
+        self.store(9000, guest_status="stopped")                            # counter gone while stopped
+        self.assertEqual(self.rows(self.m._pve_rrd("netin"))[-1]["v"]["g100"], "U")
+        with open(self.m._pve_rrd("netin") + ".fake.json") as fh:
+            self.assertEqual(json.load(fh)["ds"][0]["max"], str(self.m.PVE_NET_MAX))
+
+    def test_new_guest_is_added_to_the_files(self):
+        self.store(0)
+        time.sleep(1.1)
+        self.store(10, extra=[{"type": "lxc", "vmid": 105, "name": "new", "node": "pve",
+                               "status": "running", "cpu": 0.1, "maxcpu": 1, "mem": 1e8, "maxmem": 1e9,
+                               "netin": 1, "netout": 1, "diskread": 1, "diskwrite": 1}])
+        self.assertIn("g105", self.m._rrd_ds(self.m._pve_rrd("cpu")))
+
+    def test_page_card_and_escaping(self):
+        self.store(0)
+        self.m.write_pages("Updated now")
+        page = read(os.path.join(self.web, "proxmox.html"))
+        self.assertNotIn("<script>x", page)
+        self.assertIn("&lt;script&gt;x", page)
+        self.assertIn("Guest CPU", page)
+        index = read(os.path.join(self.web, "index.html"))
+        self.assertIn('href="proxmox.html"', index)
+        self.assertIn("1 of 1 VMs", index)
+        self.m.PROXMOX_HOST = ""                                             # turned off: pages go
+        self.m.write_pages("Updated now")
+        self.assertFalse(os.path.exists(os.path.join(self.web, "proxmox.html")))
+
+    def test_old_guests_leave_the_short_graphs(self):
+        self.store(0)
+        seen = self.m._load(self.m._pve_file("pve-seen.json"), {})
+        seen["g101"] = time.time() - 40 * 86400                             # gone for 40 days
+        self.m._save(self.m._pve_file("pve-seen.json"), seen)
+        self.assertNotIn("g101", self.m._pve_sources("cpu", "day"))
+        self.assertIn("g101", self.m._pve_sources("cpu", "year"))
+
+    def test_settings(self):
+        ok = lambda k, v: self.m.check_setting(k, v) is None   # noqa: E731
+        self.assertTrue(ok("PROXMOX_HOST", "192.168.1.20"))
+        self.assertTrue(ok("PROXMOX_HOST", "pve.lan:8006"))
+        self.assertTrue(ok("PROXMOX_HOST", ""))
+        self.assertFalse(ok("PROXMOX_HOST", "pve lan"))
+        self.assertFalse(ok("PROXMOX_HOST", "http://pve.lan"))
+        self.assertFalse(ok("PROXMOX_HOST", "pve.lan/api2"))
+        self.assertTrue(ok("PROXMOX_FINGERPRINT", "system"))
+        self.assertFalse(ok("PROXMOX_FINGERPRINT", "abc"))
+        self.assertFalse(ok("PROXMOX_TOKEN_FILE", "relative.token"))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "openssl is needed to make a test certificate")
+class ProxmoxHttpTests(Base):
+    """pve_get against a local HTTPS server: header, fingerprint, errors."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.certdir = tempfile.mkdtemp()
+        key, crt = make_cert(cls.certdir)
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != "PVEAPIToken=" + PVE_TOKEN:
+                    return self.reply(401, b'{"data":null}')
+                code, body = {"/api2/json/version": (200, b'{"data":{"version":"9.1"}}'),
+                              "/api2/json/forbidden": (403, b'{"data":null}'),
+                              "/api2/json/list": (200, b"[]")}.get(self.path, (404, b""))
+                self.reply(code, body)
+
+            def reply(self, code, body):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        cls.server = HTTPServer(("127.0.0.1", 0), H)
+        cls.server.handle_error = lambda *a: None
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+        cls.server.socket = ctx.wrap_socket(cls.server.socket, server_side=True)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        shutil.rmtree(cls.certdir, ignore_errors=True)
+
+    def setUp(self):
+        super().setUp()
+        self.m.PROXMOX_HOST = f"127.0.0.1:{self.server.server_address[1]}"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.m.print_fingerprint(self.m._pve_base())
+        self.m.PROXMOX_FINGERPRINT = out.getvalue().strip()
+
+    def test_ok_and_errors(self):
+        self.assertEqual(self.m.pve_get("/api2/json/version", PVE_TOKEN), {"version": "9.1"})
+        for path, token, msg in (("/api2/json/version", PVE_TOKEN.replace("1111", "9999"), "HTTP 401"),
+                                 ("/api2/json/forbidden", PVE_TOKEN, "PVEAuditor"),
+                                 ("/api2/json/list", PVE_TOKEN, "unexpected answer"),
+                                 ("/api2/json/nothing", PVE_TOKEN, "HTTP 404")):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(self.m.Fail, msg) as cm:
+                    self.m.pve_get(path, token)
+                self.assertNotIn("5555", str(cm.exception))
+
+    def test_certificate_mismatch(self):
+        self.m.PROXMOX_FINGERPRINT = "00" * 32
+        with self.assertRaisesRegex(self.m.Fail, "does not match PROXMOX_FINGERPRINT"):
+            self.m.pve_get("/api2/json/version", PVE_TOKEN)
+
+    def test_system_mode_really_checks_the_certificate(self):
+        self.m.PROXMOX_FINGERPRINT = "system"     # a self-signed certificate must be refused
+        with self.assertRaisesRegex(self.m.Fail, "CERTIFICATE_VERIFY_FAILED|certificate verify failed"):
+            self.m.pve_get("/api2/json/version", PVE_TOKEN)
+
+    def test_missing_fingerprint(self):
+        self.m.PROXMOX_FINGERPRINT = ""
+        with self.assertRaisesRegex(self.m.Fail, "PROXMOX_FINGERPRINT is not set"):
+            self.m.pve_get("/api2/json/version", PVE_TOKEN)
+
+
+# ------------------------------------------------ graph definitions --
+
+RPN_OPS = set("""+ - * / % ADDNAN LT LE GT GE EQ NE IF UN ISINF MIN MAX MINNAN MAXNAN LIMIT DUP POP EXC
+TIME NOW LTIME UNKN INF NEGINF PREV COUNT TREND TRENDNAN ABS SQRT FLOOR CEIL AVG SMIN SMAX STDEV
+PERCENT PERCENTNAN LAST FIRST AVERAGE MAXIMUM MINIMUM TOTAL LSLSLOPE LSLINT LSLCORREL SORT REV
+ATAN SIN COS LOG EXP POW ATAN2 RAD2DEG DEG2RAD STEPWIDTH NEWDAY NEWWEEK NEWMONTH NEWYEAR DEPTH COPY
+INDEX ROLL MEDIAN MAD""".split())
+VDEF_FUNCS = {"MAXIMUM", "MINIMUM", "AVERAGE", "STDEV", "LAST", "FIRST", "TOTAL", "PERCENT",
+              "PERCENTNAN", "LSLSLOPE", "LSLINT", "LSLCORREL"}
+VNAME = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
+
+
+def check_graph(args):
+    """The rrdtool graph rules a typo would break: names defined once, before
+    use; VDEFs only where single values belong; no stray ':' in legends."""
+    problems, series, values = [], set(), set()
+
+    def ref(name, ok, where):
+        if name not in ok:
+            problems.append(f"{where}: {name} is not defined (or is the wrong kind)")
+
+    def split(a):   # split on ':' that is not escaped
+        return [p.replace("\\:", ":") for p in re.split(r"(?<!\\):", a)]
+
+    for a in args:
+        if not re.match(r"^[A-Z0-9.]+:", a) or a.startswith("--"):
+            continue
+        kind = a.split(":", 1)[0]
+        parts = split(a)
+        if kind in ("DEF", "CDEF", "VDEF"):
+            name, _, expr = parts[1].partition("=")
+            if not VNAME.match(name) or name in series | values:
+                problems.append(f"{a}: bad or repeated name {name}")
+            if kind == "DEF":
+                if len(parts) < 4 or not parts[3] in ("AVERAGE", "MAX", "MIN", "LAST"):
+                    problems.append(f"{a}: needs file:ds:CF")
+                series.add(name)
+            else:
+                toks = expr.split(",")
+                for t in toks:
+                    if t in RPN_OPS or re.match(r"^-?[0-9.]+(e-?[0-9]+)?$", t):
+                        continue
+                    ref(t, series, a)
+                if kind == "VDEF":
+                    if toks[-1] not in VDEF_FUNCS:
+                        problems.append(f"{a}: VDEF must end in a VDEF function")
+                    values.add(name)
+                else:
+                    series.add(name)
+        elif kind.startswith(("LINE", "AREA")):
+            v = re.match(r"^([A-Za-z0-9_-]+)(#[0-9A-Fa-f]{6,8})?$", parts[1])
+            if not v:
+                problems.append(f"{a}: bad vname/colour")
+            else:
+                ref(v.group(1), series, a)
+            for extra in parts[3:]:
+                if extra not in ("STACK", "skipscale") and not extra.startswith("dashes"):
+                    problems.append(f"{a}: unexpected '{extra}' (an unescaped ':' in the legend?)")
+        elif kind == "GPRINT":
+            ref(parts[1], values, a)
+            if len(parts) != 3:
+                problems.append(f"{a}: GPRINT needs exactly vname:format (escape ':' in the format)")
+        elif kind == "HRULE":
+            pass
+        elif kind == "COMMENT":
+            if len(parts) != 2:
+                problems.append(f"{a}: unescaped ':' in COMMENT")
+        else:
+            problems.append(f"{a}: unknown graph element")
+    return problems
+
+
+class GraphDefinitionTests(Base):
+    def test_every_graph_definition(self):
+        m = self.m
+        m.create_missing_rrds()
+        v = router_values(poe=12.0, poe_budget=52.0, poe_ports={"paaaa_5": 6.0},
+                          poe_port_names={"paaaa_5": ["Switch", 5, "Port 5: <cam>"]},
+                          aps={"apx": (1000, "vap", 10.0)}, ap_names={"apx": "AP: hall"})
+        m.update_poe_rrd(v)
+        m.update_ap_rrd(v)
+        m.INTERNET_DOWN_MBIT = m.INTERNET_UP_MBIT = 250
+        m.PROXMOX_HOST = "192.168.1.20"
+        token = os.path.join(self.tmp, "t")
+        with open(token, "w") as fh:
+            fh.write(PVE_TOKEN)
+        m.PROXMOX_TOKEN_FILE = token
+        now = int(time.time())
+        m.pve_get = lambda path, tok: (pve_resources() if "resources" in path else
+                                       [{"time": now - 60, "netin": 1.0, "netout": 2.0}])
+        m.update_proxmox_rrds(m.collect_proxmox())
+        names = [n for n, _ in m.active_graphs()]
+        self.assertIn("pve-net", names)
+        self.assertIn("bandwidth", names)
+        checked = 0
+        for name in names:
+            for period, *_ in m.PERIODS:
+                opts, defs = m.graph_defs(name, period)
+                self.assertEqual(check_graph(defs), [], f"{name} ({period})")
+                checked += 1
+        self.assertGreater(checked, 40)
+
+    def test_the_checker_catches_mistakes(self):
+        self.assertTrue(check_graph(["CDEF:a=b,8,*"]))
+        self.assertTrue(check_graph(["DEF:a=/x.rrd:a:AVERAGE", "GPRINT:a:%5.1lf"]))
+        self.assertTrue(check_graph(["DEF:a=/x.rrd:a:AVERAGE", "LINE1:a#000000:Port 5: cam"]))
+        self.assertEqual(check_graph(["DEF:a=/x.rrd:a:AVERAGE", "VDEF:b=a,LAST", "GPRINT:b:%5.1lf",
+                                      "LINE1:a#000000:Port 5\\: cam:dashes"]), [])
 
 
 # ------------------------------------------------------- real rrdtool --

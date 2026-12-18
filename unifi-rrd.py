@@ -79,6 +79,14 @@ DIRIGERA_HUB = ""
 DIRIGERA_TOKEN_FILE = "/etc/unifi-rrd/dirigera.token"
 DIRIGERA_FINGERPRINT = ""
 
+# Proxmox VE (optional, read-only): the server's address, a file with an API
+# token (user@realm!tokenid=secret) of a user with the PVEAuditor role, and
+# the server's certificate fingerprint ("system" for a certificate from a
+# public CA, e.g. Let's Encrypt). Leave PROXMOX_HOST empty to turn it off.
+PROXMOX_HOST = ""
+PROXMOX_TOKEN_FILE = "/etc/unifi-rrd/proxmox.token"
+PROXMOX_FINGERPRINT = ""
+
 GRAPH_WIDTH = 800
 GRAPH_HEIGHT = 200
 
@@ -108,7 +116,7 @@ import tempfile
 import time
 import urllib.parse
 
-VERSION = "2.0"
+VERSION = "2.1"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1781,6 +1789,479 @@ def _ikea_labels():
         return {}
 
 
+# --------------------------------------------------------------- Proxmox --
+# Proxmox VE, read-only. One call to /cluster/resources gives every node,
+# guest (VM and container) and storage with their usage; one call per node
+# to /nodes/<node>/rrddata gives the node's network traffic. It uses an API
+# token of a user with the PVEAuditor role (read only), and every request
+# checks the server's certificate against PROXMOX_FINGERPRINT, like the
+# UniFi console. Both endpoints are part of Proxmox's documented API.
+
+PROXMOX_PORT = 8006
+PVE_NET_MAX = 1250000000       # 10 Gbit/s per guest: anything faster is a counter jump
+PVE_DISK_MAX = 20000000000     # 20 GB/s
+PVE_TOKEN_RE = re.compile(r"^[^\s!=@]+@[^\s!=@]+![A-Za-z0-9][A-Za-z0-9_.-]*=[A-Za-z0-9-]{8,}$")
+
+# metric file, rrd type, min:max
+PVE_METRICS = [
+    ("node-cpu", "GAUGE", "0:100"),            # % of the host's CPU
+    ("node-mem", "GAUGE", "0:U"),              # bytes used
+    ("node-memtotal", "GAUGE", "0:U"),         # bytes installed
+    ("node-netin", "GAUGE", "0:U"),            # bytes/s
+    ("node-netout", "GAUGE", "0:U"),
+    ("cpu", "GAUGE", "0:U"),                   # cores in use, per guest
+    ("mem", "GAUGE", "0:U"),                   # bytes, per guest
+    ("netin", "DERIVE", f"0:{PVE_NET_MAX}"),   # byte counters, per guest
+    ("netout", "DERIVE", f"0:{PVE_NET_MAX}"),
+    ("diskread", "DERIVE", f"0:{PVE_DISK_MAX}"),
+    ("diskwrite", "DERIVE", f"0:{PVE_DISK_MAX}"),
+    ("storage", "GAUGE", "0:100"),             # % used, per storage
+]
+
+# graph name, title, the file that must exist for it
+PVE_GRAPHS = [
+    ("pve-node-cpu", "Host CPU", "node-cpu"),
+    ("pve-node-mem", "Host memory", "node-mem"),
+    ("pve-node-net", "Host network", "node-netin"),
+    ("pve-guests", "Guests running", "guests"),
+    ("pve-cpu", "Guest CPU", "cpu"),
+    ("pve-mem", "Guest memory", "mem"),
+    ("pve-net", "Guest network", "netin"),
+    ("pve-disk", "Guest disk I/O", "diskread"),
+    ("pve-storage", "Storage", "storage"),
+]
+
+
+def _pve_rrd(metric):
+    return os.path.join(os.path.dirname(RRD_FILE), f"pve-{metric}.rrd")
+
+
+def _pve_file(name):
+    return os.path.join(os.path.dirname(RRD_FILE), name)
+
+
+def _pve_base():
+    h = re.sub(r"^https?://", "", PROXMOX_HOST.strip()).rstrip("/")
+    if h.startswith("["):                      # [IPv6] or [IPv6]:port
+        has_port = "]:" in h
+    elif h.count(":") > 1:                     # bare IPv6
+        h, has_port = f"[{h}]", False
+    else:
+        has_port = ":" in h
+    return "https://" + (h if has_port else f"{h}:{PROXMOX_PORT}")
+
+
+def _pve_token():
+    try:
+        with open(PROXMOX_TOKEN_FILE) as fh:
+            token = fh.read().strip()
+    except OSError as e:
+        raise Fail(f"cannot read the Proxmox token file {PROXMOX_TOKEN_FILE}: {e.strerror}")
+    if not PVE_TOKEN_RE.match(token):   # never print the file's content
+        raise Fail(f"{PROXMOX_TOKEN_FILE} should hold one line like "
+                   "unifi-rrd@pve!graphs=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+    return token
+
+
+def pve_get(path, token):
+    """GET one API path on the Proxmox server; returns the answer's "data".
+    Never logs the token."""
+    base = _pve_base()
+    pinned = PROXMOX_FINGERPRINT.strip().lower() != "system"
+    if pinned and not _norm_fp(PROXMOX_FINGERPRINT):
+        raise Fail("PROXMOX_FINGERPRINT is not set; run: unifi-rrd.py --fingerprint " + base)
+    conn = _connect(base, pinned)
+    try:
+        if pinned:
+            der = conn.sock.getpeercert(binary_form=True)
+            if hashlib.sha256(der).hexdigest() != _norm_fp(PROXMOX_FINGERPRINT):
+                raise Fail("the Proxmox server's certificate does not match PROXMOX_FINGERPRINT "
+                           f"(it is {_fmt_fp(der)}); if you renewed it, run install.sh --reconfigure")
+        conn.request("GET", path, headers={
+            "Authorization": "PVEAPIToken=" + token,
+            "Accept": "application/json",
+            "User-Agent": "unifi-rrd/" + VERSION})
+        resp = conn.getresponse()
+        body = resp.read(MAX_BYTES + 1)
+    except socket.timeout:
+        raise Fail(f"the Proxmox server did not answer within {TIMEOUT} seconds")
+    except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+        raise Fail(f"request to the Proxmox server failed: {type(e).__name__}: {e}")
+    finally:
+        conn.close()
+    where = path.split("?")[0]
+    if resp.status == 401:
+        raise Fail("the Proxmox server refused the API token (HTTP 401); check the token file")
+    if resp.status == 403:
+        raise Fail(f"the API token may not read {where} (HTTP 403); give the user the "
+                   "PVEAuditor role on / (see the README)")
+    if resp.status != 200:
+        raise Fail(f"HTTP {resp.status} from the Proxmox server for {where}")
+    if len(body) > MAX_BYTES:
+        raise Fail(f"answer from the Proxmox server is larger than {MAX_BYTES >> 20} MB for {where}")
+    try:
+        ans = json.loads(body)
+    except (ValueError, RecursionError):
+        raise Fail(f"the Proxmox server did not answer with JSON for {where}")
+    if not isinstance(ans, dict) or "data" not in ans:
+        raise Fail(f"unexpected answer from the Proxmox server for {where}")
+    return ans["data"]
+
+
+def _pve_id(prefix, text):
+    return prefix + hashlib.sha1(str(text).encode()).hexdigest()[:12]
+
+
+def _pve_node_net(node, token):
+    """The node's latest network rates [in, out] in bytes/s, from the
+    one-minute averages Proxmox keeps itself."""
+    rows = pve_get(f"/api2/json/nodes/{urllib.parse.quote(node, safe='')}/rrddata"
+                   "?timeframe=hour&cf=AVERAGE", token)
+    if not isinstance(rows, list):
+        raise Fail(f"unexpected network data for node {node}")
+    newest = None
+    for r in rows:
+        if isinstance(r, dict) and cnt(r.get("netin")) is not None and cnt(r.get("netout")) is not None:
+            if newest is None or (num(r.get("time")) or 0) > (num(newest.get("time")) or 0):
+                newest = r
+    if newest is None or time.time() - (num(newest.get("time")) or 0) > 15 * 60:
+        return [None, None]   # nothing recent: a gap, not zero
+    return [cnt(newest["netin"]), cnt(newest["netout"])]
+
+
+def collect_proxmox():
+    token = _pve_token()
+    res = pve_get("/api2/json/cluster/resources", token)
+    if not isinstance(res, list):
+        raise Fail("unexpected answer from the Proxmox server (no resource list)")
+    now = int(time.time())
+    out = {"nodes": [], "guests": [], "storage": [], "names": {}, "seen": {},
+           "metrics": {m[0]: {} for m in PVE_METRICS}, "running": 0, "stopped": 0, "time": now}
+    m = out["metrics"]
+    shared_done = set()
+    for r in res:
+        if not isinstance(r, dict):
+            continue
+        kind = r.get("type")
+        node = str(r.get("node") or "")[:64]
+        if kind == "node" and node:
+            ds = _pve_id("n", node)
+            online = r.get("status") == "online"
+            cpu = num(r.get("cpu"), 0, 1)
+            mem, maxmem = cnt(r.get("mem")), cnt(r.get("maxmem"))
+            if mem is not None and maxmem and mem > maxmem:
+                mem = None
+            disk, maxdisk = cnt(r.get("disk")), cnt(r.get("maxdisk"))
+            out["names"][ds] = node
+            out["seen"][ds] = now
+            out["nodes"].append({"name": node, "online": online, "ds": ds,
+                                 "cpu": None if cpu is None else round(cpu * 100, 1),
+                                 "cores": cnt(r.get("maxcpu")), "mem": [mem, maxmem],
+                                 "disk": [disk, maxdisk], "uptime": cnt(r.get("uptime")) if online else None})
+            if online:
+                m["node-cpu"][ds] = None if cpu is None else cpu * 100
+                m["node-mem"][ds] = mem
+                m["node-memtotal"][ds] = maxmem
+        elif kind in ("qemu", "lxc"):
+            if r.get("template") in (1, True, "1"):
+                continue
+            vmid = num(r.get("vmid"), 1, 999999999)
+            if vmid is None or vmid != int(vmid):
+                continue
+            vmid = int(vmid)
+            ds = f"g{vmid}"
+            name = str(r.get("name") or "")[:64]
+            status = str(r.get("status") or "unknown")[:20]
+            running = status == "running"
+            out["running" if running else "stopped"] += 1
+            cpu, cores = num(r.get("cpu"), 0, 1), cnt(r.get("maxcpu"))
+            mem, maxmem = cnt(r.get("mem")), cnt(r.get("maxmem"))
+            out["names"][ds] = f"{vmid} {name}".strip()
+            out["seen"][ds] = now
+            out["guests"].append({"vmid": vmid, "name": name, "type": "VM" if kind == "qemu" else "CT",
+                                  "node": node, "status": status,
+                                  "cpu": None if cpu is None else round(cpu * 100, 1), "cores": cores,
+                                  "mem": [mem, maxmem], "uptime": cnt(r.get("uptime")) if running else None})
+            if running:
+                m["cpu"][ds] = cpu * cores if cpu is not None and cores is not None else None
+                m["mem"][ds] = mem
+                for key in ("netin", "netout", "diskread", "diskwrite"):
+                    m[key][ds] = cnt(r.get(key))
+            else:   # really nothing in use; the counters restart when it starts again
+                m["cpu"][ds] = 0.0
+                m["mem"][ds] = 0.0
+                for key in ("netin", "netout", "diskread", "diskwrite"):
+                    m[key][ds] = None
+        elif kind == "storage":
+            name = str(r.get("storage") or "")[:64]
+            if not name:
+                continue
+            shared = r.get("shared") in (1, True, "1")
+            label = name if shared else f"{name} ({node})"
+            if shared:
+                if name in shared_done:
+                    continue
+                shared_done.add(name)
+            ds = _pve_id("s", label)
+            used, total = cnt(r.get("disk")), cnt(r.get("maxdisk"))
+            ok = r.get("status") == "available" and used is not None and bool(total) and used <= total
+            out["names"][ds] = label
+            out["seen"][ds] = now
+            out["storage"].append({"name": label, "available": r.get("status") == "available",
+                                   "used": used, "total": total})
+            m["storage"][ds] = used / total * 100 if ok else None
+    if not out["nodes"]:
+        raise Fail("the Proxmox server listed no nodes; does the token have the PVEAuditor role on / ?")
+    for n in out["nodes"]:
+        if not n["online"]:
+            continue
+        try:
+            rx, tx = _pve_node_net(n["name"], token)
+        except Fail as e:
+            log.warning("Proxmox: network traffic of node %s: %s", n["name"], e)
+            rx = tx = None
+        m["node-netin"][n["ds"]], m["node-netout"][n["ds"]] = rx, tx
+        n["net"] = [rx, tx]
+    out["nodes"].sort(key=lambda x: x["name"].lower())
+    out["guests"].sort(key=lambda x: x["vmid"])
+    out["storage"].sort(key=lambda x: x["name"].lower())
+    return out
+
+
+def update_proxmox_rrds(px):
+    _merge_names(_pve_file("pve-names.json"), px["names"])
+    seen = _load(_pve_file("pve-seen.json"), {})
+    seen = seen if isinstance(seen, dict) else {}
+    seen.update(px["seen"])
+    _save(_pve_file("pve-seen.json"), seen)
+    for metric, dstype, minmax in PVE_METRICS:
+        update_dynamic_rrd(_pve_rrd(metric), px["metrics"][metric], minmax, dstype)
+    path = _pve_rrd("guests")
+    if not os.path.exists(path):
+        rrdtool("create", path, "--step", STEP, "--no-overwrite",
+                f"DS:running:GAUGE:{HEARTBEAT}:0:U", f"DS:stopped:GAUGE:{HEARTBEAT}:0:U", *_rras())
+    rrdtool("update", path, f"N:{px['running']}:{px['stopped']}")
+    _save(_pve_file("pve-status.json"), {k: px[k] for k in ("nodes", "guests", "storage", "time")})
+
+
+def _pve_sources(metric, period):
+    """The data sources in a Proxmox RRD that were seen during the period, so
+    a guest deleted months ago doesn't clutter the day graph's legend."""
+    seconds = next(p[2] for p in PERIODS if p[0] == period)
+    seen = _load(_pve_file("pve-seen.json"), {})
+    cutoff = time.time() - seconds
+    return [ds for ds in _rrd_ds(_pve_rrd(metric))
+            if not isinstance(seen, dict) or (num(seen.get(ds)) or 0) >= cutoff]
+
+
+def _sum_cdef(name, parts):
+    return f"CDEF:{name}=" + ",".join(parts[:1] + [f"{x},ADDNAN" for x in parts[1:]])
+
+
+def pve_graph_defs(name, period):
+    labels = _load(_pve_file("pve-names.json"), {})
+    labels = labels if isinstance(labels, dict) else {}
+
+    def lab(ds):
+        return f"{legend(labels.get(ds, ds), 0)[:24]:<24}"
+
+    def q(metric):
+        return _pve_rrd(metric).replace(":", "\\:")
+
+    d = []
+    if name == "pve-guests":
+        p = q("guests")
+        return ["--vertical-label", "guests", "--lower-limit", "0", "--units-exponent", "0"], [
+            f"DEF:r={p}:running:AVERAGE", f"DEF:s={p}:stopped:AVERAGE", f"DEF:rm={p}:running:MAX",
+            "VDEF:rl=r,LAST", "VDEF:ra=r,AVERAGE", "VDEF:rp=rm,MAXIMUM", "VDEF:sl=s,LAST",
+            "COMMENT:             Current   Average      Peak\\n",
+            f"AREA:r{GREEN}C0:Running  ", "GPRINT:rl:%7.0lf", "GPRINT:ra:%9.1lf", "GPRINT:rp:%9.0lf\\n",
+            f"LINE1.5:s{GREY}:Stopped  ", "GPRINT:sl:%7.0lf\\n"]
+    if name == "pve-node-cpu":
+        d.append("COMMENT:                          Current   Average      Peak\\n")
+        for i, ds in enumerate(_pve_sources("node-cpu", period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            d += [f"DEF:{ds}={q('node-cpu')}:{ds}:AVERAGE", f"DEF:{ds}x={q('node-cpu')}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"LINE2:{ds}{col}:{lab(ds)}",
+                  f"GPRINT:{ds}l:%7.1lf %%", f"GPRINT:{ds}a:%7.1lf %%", f"GPRINT:{ds}p:%7.1lf %%\\n"]
+        opts = ["--vertical-label", "%", "--lower-limit", "0", "--upper-limit", "100"]
+    elif name == "pve-node-mem":
+        d.append("COMMENT:                          Current   Average      Peak     Total\\n")
+        for i, ds in enumerate(_pve_sources("node-mem", period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            d += [f"DEF:{ds}={q('node-mem')}:{ds}:AVERAGE", f"DEF:{ds}x={q('node-mem')}:{ds}:MAX",
+                  f"DEF:{ds}t={q('node-memtotal')}:{ds}:AVERAGE",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"VDEF:{ds}tl={ds}t,LAST",
+                  f"AREA:{ds}{col}60:{lab(ds)}" + (":STACK" if i else ""),
+                  f"GPRINT:{ds}l:%6.1lf %sB", f"GPRINT:{ds}a:%6.1lf %sB",
+                  f"GPRINT:{ds}p:%6.1lf %sB", f"GPRINT:{ds}tl:%6.1lf %sB\\n"]
+        srcs = _pve_sources("node-mem", period)
+        if srcs:
+            d += [_sum_cdef("tot", [f"{ds}t" for ds in srcs]), f"LINE1.5:tot{DARK}:Installed\\n:dashes"]
+        opts = ["--vertical-label", "bytes", "--base", "1024", "--lower-limit", "0"]
+    elif name == "pve-node-net":
+        d.append("COMMENT:                          Current   Average      Peak     Total\\n")
+        for i, ds in enumerate(_pve_sources("node-netin", period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            for way in ("in", "out"):
+                f_ = q(f"node-net{way}")
+                v = f"{ds}{way}"
+                d += [f"DEF:{v}={f_}:{ds}:AVERAGE", f"DEF:{v}x={f_}:{ds}:MAX", f"CDEF:{v}b={v},8,*",
+                      f"CDEF:{v}xb={v}x,8,*", f"CDEF:{v}g={v},1000000000,/",
+                      f"VDEF:{v}l={v}b,LAST", f"VDEF:{v}a={v}b,AVERAGE", f"VDEF:{v}p={v}xb,MAXIMUM",
+                      f"VDEF:{v}t={v}g,TOTAL"]
+            name_in = legend(f"{labels.get(ds, ds)} in", 0)[:24]
+            name_out = legend(f"{labels.get(ds, ds)} out", 0)[:24]
+            d += [f"AREA:{ds}inb{col}60:{name_in:<24}", f"GPRINT:{ds}inl:%7.2lf %sb/s",
+                  f"GPRINT:{ds}ina:%7.2lf %sb/s", f"GPRINT:{ds}inp:%7.2lf %sb/s", f"GPRINT:{ds}int:%8.2lf GB\\n",
+                  f"LINE2:{ds}outb{col}:{name_out:<24}", f"GPRINT:{ds}outl:%7.2lf %sb/s",
+                  f"GPRINT:{ds}outa:%7.2lf %sb/s", f"GPRINT:{ds}outp:%7.2lf %sb/s", f"GPRINT:{ds}outt:%8.2lf GB\\n"]
+        opts = ["--vertical-label", "bits per second", "--base", "1000", "--lower-limit", "0"]
+    elif name in ("pve-cpu", "pve-mem"):
+        metric = name[4:]
+        f_ = q(metric)
+        if metric == "cpu":
+            d.append("COMMENT:                          Current   Average      Peak  (cores)\\n")
+            fmt, opts = "%7.2lf", ["--vertical-label", "cores in use", "--lower-limit", "0",
+                                   "--units-exponent", "0"]
+        else:
+            d.append("COMMENT:                          Current   Average      Peak\\n")
+            fmt, opts = "%6.1lf %sB", ["--vertical-label", "bytes", "--base", "1024", "--lower-limit", "0"]
+        for i, ds in enumerate(_pve_sources(metric, period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            d += [f"DEF:{ds}={f_}:{ds}:AVERAGE", f"DEF:{ds}x={f_}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"AREA:{ds}{col}C0:{lab(ds)}" + (":STACK" if i else ""),
+                  f"GPRINT:{ds}l:{fmt}", f"GPRINT:{ds}a:{fmt}", f"GPRINT:{ds}p:{fmt}\\n"]
+    elif name in ("pve-net", "pve-disk"):
+        a, b = ("netin", "netout") if name == "pve-net" else ("diskread", "diskwrite")
+        bits = name == "pve-net"
+        unit = "%sb/s" if bits else "%sB/s"
+        d.append("COMMENT:                          Current   Average      Peak     Total\\n")
+        for i, ds in enumerate(_pve_sources(a, period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            mul = "8,*" if bits else "1,*"
+            d += [f"DEF:{ds}a={q(a)}:{ds}:AVERAGE", f"DEF:{ds}b={q(b)}:{ds}:AVERAGE",
+                  f"DEF:{ds}ax={q(a)}:{ds}:MAX", f"DEF:{ds}bx={q(b)}:{ds}:MAX",
+                  f"CDEF:{ds}={ds}a,{ds}b,ADDNAN,{mul}", f"CDEF:{ds}x={ds}ax,{ds}bx,ADDNAN,{mul}",
+                  f"CDEF:{ds}g={ds}a,{ds}b,ADDNAN,1000000000,/",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}v={ds},AVERAGE", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"VDEF:{ds}t={ds}g,TOTAL",
+                  f"AREA:{ds}{col}C0:{lab(ds)}" + (":STACK" if i else ""),
+                  f"GPRINT:{ds}l:%7.2lf {unit}", f"GPRINT:{ds}v:%7.2lf {unit}",
+                  f"GPRINT:{ds}p:%7.2lf {unit}", f"GPRINT:{ds}t:%8.2lf GB\\n"]
+        d.append("COMMENT:" + ("Download + upload" if bits else "Read + write").replace(":", "\\:")
+                 + " per guest\\n")
+        opts = ["--vertical-label", "bits per second" if bits else "bytes per second",
+                "--base", "1000", "--lower-limit", "0"]
+    elif name == "pve-storage":
+        d.append("COMMENT:                          Current      Peak\\n")
+        for i, ds in enumerate(_pve_sources("storage", period)):
+            col = PORT_COLORS[i % len(PORT_COLORS)]
+            d += [f"DEF:{ds}={q('storage')}:{ds}:AVERAGE", f"DEF:{ds}x={q('storage')}:{ds}:MAX",
+                  f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}p={ds}x,MAXIMUM",
+                  f"LINE2:{ds}{col}:{lab(ds)}",
+                  f"GPRINT:{ds}l:%7.1lf %%", f"GPRINT:{ds}p:%7.1lf %%\\n"]
+        opts = ["--vertical-label", "% used", "--lower-limit", "0", "--upper-limit", "100", "--rigid"]
+    else:
+        raise Fail(f"unknown graph {name}")
+    if len(d) == 1:
+        d.append("COMMENT:No data yet\\n")
+    return opts, d
+
+
+def proxmox_html():
+    st = _load(_pve_file("pve-status.json"), None)
+    if not isinstance(st, dict):
+        return ""
+    e = html.escape
+
+    def gb(b):
+        return "?" if b is None else f"{b / 1e9:.1f}"
+
+    def pct(a, b):
+        return f"{a / b * 100:.0f}%" if a is not None and b else "?"
+
+    when = datetime.datetime.fromtimestamp(st.get("time", 0)).strftime("%H:%M")
+    rows = []
+    for n in st.get("nodes") or []:
+        state = '<span class="on">Online</span>' if n.get("online") else '<span class="bad">Offline</span>'
+        mem, disk = n.get("mem") or [None, None], n.get("disk") or [None, None]
+        cells = (e(n.get("name", "")), state,
+                 "" if n.get("cpu") is None else f"{n['cpu']:.0f}%" + (
+                     f" <small>of {n['cores']:g} cores</small>" if isinstance(n.get("cores"), (int, float)) else ""),
+                 f"{pct(*mem)} <small>({gb(mem[0])} of {gb(mem[1])} GB)</small>",
+                 f"{pct(*disk)} <small>({gb(disk[0])} of {gb(disk[1])} GB)</small>",
+                 fmt_uptime(n.get("uptime")) if n.get("uptime") else "")
+        rows.append("<tr>" + "".join(f'<td class="c{i}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
+    out = ('<section><h2>Hosts <small>at ' + when + '</small></h2><div class="tw"><table>'
+           '<tr><th class="c0">Host</th><th class="c1">State</th><th class="c2">CPU</th>'
+           '<th class="c3">Memory</th><th class="c4">Root disk</th><th class="c5">Uptime</th></tr>'
+           + "".join(rows) + "</table></div></section>")
+    rows = []
+    for g in st.get("guests") or []:
+        running = g.get("status") == "running"
+        state = '<span class="on">Running</span>' if running else e(g.get("status", "").capitalize())
+        mem = g.get("mem") or [None, None]
+        cells = (str(g.get("vmid", "")), e(g.get("name", "")), e(g.get("type", "")), e(g.get("node", "")),
+                 state, f"{g['cpu']:.0f}%" if running and g.get("cpu") is not None else "",
+                 f"{gb(mem[0])} of {gb(mem[1])} GB" if running else "",
+                 fmt_uptime(g.get("uptime")) if g.get("uptime") else "")
+        rows.append("<tr>" + "".join(f'<td class="c{i}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
+    if rows:
+        out += ('<section><h2>Guests</h2><div class="tw"><table>'
+                '<tr><th class="c0">ID</th><th class="c1">Name</th><th class="c2">Type</th>'
+                '<th class="c3">Host</th><th class="c4">State</th><th class="c5">CPU</th>'
+                '<th class="c6">Memory</th><th class="c7">Uptime</th></tr>'
+                + "".join(rows) + "</table></div></section>")
+    rows = []
+    for s in st.get("storage") or []:
+        used, total = s.get("used"), s.get("total")
+        p = used / total * 100 if used is not None and total else None
+        usage = ("" if p is None else
+                 (f'<span class="bad">{p:.0f}%</span>' if p >= 90 else f"{p:.0f}%")
+                 + f" <small>({gb(used)} of {gb(total)} GB)</small>")
+        cells = (e(s.get("name", "")), "Available" if s.get("available") else '<span class="bad">Not available</span>',
+                 usage)
+        rows.append("<tr>" + "".join(f'<td class="c{i}">{c}</td>' for i, c in enumerate(cells)) + "</tr>")
+    if rows:
+        out += ('<section><h2>Storage</h2><div class="tw"><table>'
+                '<tr><th class="c0">Storage</th><th class="c1">State</th><th class="c2">Used</th></tr>'
+                + "".join(rows) + "</table></div></section>")
+    return out
+
+
+def proxmox_card_rows():
+    st = _load(_pve_file("pve-status.json"), {})
+    st = st if isinstance(st, dict) else {}
+    e = html.escape
+    rows = []
+    for n in st.get("nodes") or []:
+        mem = n.get("mem") or [None, None]
+        bits = [f"up {fmt_uptime(n['uptime'])}" if n.get("uptime") else "",
+                f"CPU {n['cpu']:.0f}%" if n.get("cpu") is not None else "",
+                f"mem {mem[0] / mem[1] * 100:.0f}%" if mem[0] is not None and mem[1] else ""]
+        dot = '<i class="dot ok"></i>' if n.get("online") else '<i class="dot bad"></i>'
+        rows.append((dot + e(n.get("name", "")), " · ".join(b for b in bits if b) if n.get("online")
+                     else '<span class="bad">offline</span>'))
+    guests = st.get("guests") or []
+    if guests:
+        vms = [g for g in guests if g.get("type") == "VM"]
+        cts = [g for g in guests if g.get("type") == "CT"]
+        run = lambda gs: sum(1 for g in gs if g.get("status") == "running")   # noqa: E731
+        parts = ([f"{run(vms)} of {len(vms)} VMs"] if vms else []) + ([f"{run(cts)} of {len(cts)} containers"]
+                                                                       if cts else [])
+        rows.append(("Running", " · ".join(parts)))
+    full = [s for s in st.get("storage") or []
+            if s.get("used") is not None and s.get("total") and s["used"] / s["total"] >= 0.9]
+    if full:
+        rows.append(("Storage", '<span class="bad">' + e(", ".join(
+            f"{s['name']} {s['used'] / s['total'] * 100:.0f}%" for s in full)) + " full</span>"))
+    return rows
+
+
 def _rrd_ds(path):
     """The data sources in an RRD, in the order they were added."""
     try:
@@ -1800,6 +2281,8 @@ def active_graphs():
         graphs += [g for g in machine_graphs() if g[0] != "__html__"]
         if len(_uptime_sources()) > 1:
             graphs.append(("servers-uptime", "Uptime, all servers"))
+    if PROXMOX_HOST.strip():
+        graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
     if DIRIGERA_HUB.strip():
         if os.path.exists(_ikea_rrd("on")):
             graphs.append(("ikea-on", "IKEA lights and plugs on"))
@@ -2202,6 +2685,8 @@ def _usage_defs(q, step):
 
 
 def graph_defs(name, period="day"):
+    if name.startswith("pve-"):
+        return pve_graph_defs(name, period)
     if name == "servers-uptime":
         return all_uptime_defs()
     if name.startswith(("server-", "m-")):
@@ -2485,6 +2970,8 @@ def _graph_prefix(name):
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
     if name == "servers-uptime":
         return ""
+    if name.startswith("pve-"):
+        return "Proxmox "
     if name.startswith("server-"):
         return (_load(_server_file("server-status.json"), {}).get("host") or "Server") + " "
     if name.startswith("m-"):
@@ -2800,6 +3287,10 @@ def overview_html(sections):
             rows.append(('<i class="dot ok"></i>' + e(m.get("title") or mid), " · ".join(b for b in bits if b)))
         cards.append(_card("Servers", _page_name("server"), rows))
 
+    # Proxmox
+    if "proxmox" in have:
+        cards.append(_card("Proxmox", _page_name("proxmox"), proxmox_card_rows()))
+
     # IKEA
     if "ikea" in have:
         ik = _load(os.path.join(_ikea_dir(), "ikea-status.json"), {})
@@ -2852,12 +3343,17 @@ def write_pages(status):
                              + [g for g in graphs if g[0].startswith("server-")] + others))
         else:
             sections.append(("server", host, server_html(), [g for g in graphs if g[0].startswith("server-")]))
+    has_pve = bool(PROXMOX_HOST.strip()) and os.path.exists(_pve_file("pve-status.json"))
+    if has_pve:
+        sections.append(("proxmox", "Proxmox", proxmox_html(), [g for g in graphs if g[0].startswith("pve-")]))
     if has_ikea:
         sections.append(("ikea", "IKEA", ikea_html(), [g for g in graphs if g[0].startswith("ikea-")]))
-    else:   # IKEA turned off: remove its old pages
-        for period, _, _, _ in PERIODS:
+    for sec, on in (("ikea", has_ikea), ("proxmox", has_pve)):
+        if on:
+            continue
+        for period, _, _, _ in PERIODS:   # turned off: remove its old pages
             try:
-                os.remove(os.path.join(WEB_DIR, _page_name("ikea", period)))
+                os.remove(os.path.join(WEB_DIR, _page_name(sec, period)))
             except FileNotFoundError:
                 pass
 
@@ -2913,6 +3409,8 @@ def write_pages(status):
                 parts.append(
                     f'<section><h2>{label}</h2>'
                     f'<img src="{png}?v={ver}" alt="{label}, last {plabel.lower()}"></section>')
+            if not parts and sec == "proxmox":
+                parts.append("<section><p class=note>Graphs appear after the next run.</p></section>")
             if not parts and sec == "ikea":
                 parts.append("<section><p class=note>Graphs appear after a few runs, "
                              "for the devices that report values (power, sensors).</p></section>")
@@ -3045,6 +3543,8 @@ def health_report():
             lines.append(f"{part}: ok ({_age(rec['last_ok'])})" if rec.get("last_ok") else f"{part}: ok")
     checks = [(RRD_FILE, 3 * STEP), (INTERNET_RRD_FILE, 3 * STEP), (POE_RRD_FILE, 3 * STEP),
               (FLOWS_RRD_FILE, 4 * STEP), (APPS_RRD_FILE, 5 * STEP), (_usage_rrd(), 3 * 3600)]
+    if PROXMOX_HOST.strip():
+        checks.append((_pve_rrd("guests"), 3 * STEP))
     for path, limit in checks:
         try:
             last = rrd_last(path)
@@ -3061,7 +3561,8 @@ def health_report():
     elif time.time() - os.path.getmtime(png) > 3 * STEP:
         problems.append(f"graphs were last drawn {_age(os.path.getmtime(png))}")
     for path, what in ((API_KEY_FILE, "the API key"), (CONFIG_FILE, "the settings"),
-                       (DIRIGERA_TOKEN_FILE, "the DIRIGERA token")):
+                       (DIRIGERA_TOKEN_FILE, "the DIRIGERA token"),
+                       (PROXMOX_TOKEN_FILE, "the Proxmox token")):
         try:
             mode = os.stat(path).st_mode
         except OSError:
@@ -3093,6 +3594,7 @@ CONFIG_KEYS = {
     "INTERNET_DOWN_MBIT": int, "INTERNET_UP_MBIT": int, "PING_TARGET": str,
     "SERVER_PAGE": int, "SERVER_INTERFACES": str, "SERVER_DISKS": str, "DASHBOARD_DATA": str,
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
+    "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
 }
 
 
@@ -3101,7 +3603,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
 INT_RANGES = {"GRAPH_WIDTH": (200, 4000), "GRAPH_HEIGHT": (80, 2000), "POE_BUDGET": (0, 100000),
               "INTERNET_DOWN_MBIT": (0, 1000000), "INTERNET_UP_MBIT": (0, 1000000), "SERVER_PAGE": (0, 1)}
 PATH_KEYS = ("API_KEY_FILE", "RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE",
-             "APPS_RRD_FILE", "USAGE_RRD_FILE", "WEB_DIR", "DIRIGERA_TOKEN_FILE")
+             "APPS_RRD_FILE", "USAGE_RRD_FILE", "WEB_DIR", "DIRIGERA_TOKEN_FILE", "PROXMOX_TOKEN_FILE")
 
 
 def check_setting(key, val):
@@ -3124,7 +3626,7 @@ def check_setting(key, val):
         if u.scheme != "https" or not u.hostname or not HOST_RE.match(u.hostname) or port == -1 \
                 or u.path not in ("", "/") or u.query or u.username:
             return "CONSOLE must look like https://192.168.1.1 (https, an address, maybe a port)"
-    elif key in ("FINGERPRINT", "DIRIGERA_FINGERPRINT"):
+    elif key in ("FINGERPRINT", "DIRIGERA_FINGERPRINT", "PROXMOX_FINGERPRINT"):
         if val and val.lower() != "system" and len(_norm_fp(val)) != 64:
             return f"{key} must be a SHA-256 fingerprint (64 hex digits), or empty"
         if key == "FINGERPRINT" and re.sub(r"[0-9A-Fa-f:\s]", "", val) and val.lower() != "system":
@@ -3154,6 +3656,16 @@ def check_setting(key, val):
         hostpart = h.rsplit(":", 1)[0] if h.count(":") == 1 else h
         if val and not HOST_RE.match(hostpart):
             return "DIRIGERA_HUB must be the hub's address, like 192.168.1.50"
+    elif key == "PROXMOX_HOST":
+        if val:
+            u = urllib.parse.urlsplit(val if "://" in val else "https://" + val)
+            try:
+                port = u.port
+            except ValueError:
+                port = -1
+            if u.scheme != "https" or not u.hostname or not HOST_RE.match(u.hostname) or port == -1 \
+                    or u.path not in ("", "/") or u.query or u.username:
+                return "PROXMOX_HOST must be the server's address, like 192.168.1.20 or 192.168.1.20:8006"
     return None
 
 
@@ -3235,6 +3747,16 @@ def print_summary(v):
         print("  other machines (Dashboard): " + (
             ", ".join(f"{m['title']}{'' if m['online'] else ' (offline)'}" for m in ms.values())
             or "none besides this one" if d else "Dashboard data not found (set DASHBOARD_DATA)"))
+    if "proxmox" in v:
+        px = v["proxmox"]
+        if px:
+            hosts = ", ".join(
+                f"{n['name']} ({'CPU ' + format(n['cpu'], '.0f') + '%' if n.get('cpu') is not None else 'online'})"
+                if n["online"] else f"{n['name']} (offline)" for n in px["nodes"])
+            print(f"  Proxmox: hosts {hosts}; guests {px['running']} running, {px['stopped']} stopped; "
+                  f"storage {len(px['storage'])}")
+        else:
+            print("  Proxmox: " + na)
     if "ikea" in v:
         k = v["ikea"]
         print("  IKEA: " + (f"{k['devices']} devices, {k['lights_on']}/{k['lights']} lights on, "
@@ -3312,6 +3834,12 @@ def main():
                 print("warning: " + str(e), file=sys.stderr)
             v["data_usage"] = usage_totals()
             v["data_usage_note"] = _load(_usage_path("usage.state"), {}).get("fill", {}).get("note")
+            if PROXMOX_HOST.strip():
+                try:
+                    v["proxmox"] = collect_proxmox()
+                except Fail as e:
+                    v["proxmox"] = None
+                    print("warning: Proxmox: " + str(e), file=sys.stderr)
             if DIRIGERA_HUB.strip():
                 try:
                     ik = collect_ikea()
@@ -3398,6 +3926,8 @@ def run(graphs_only, health):
             step(health, "server", lambda: update_server_rrds(collect_server()))
             if _dashboard_dir():
                 step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))
+        if PROXMOX_HOST.strip():
+            step(health, "Proxmox", lambda: update_proxmox_rrds(collect_proxmox()))
         if DIRIGERA_HUB.strip():
             step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
 
