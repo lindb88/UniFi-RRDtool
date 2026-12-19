@@ -512,6 +512,15 @@ each server's firewall dropped or rejected, per minute, stacked.
   exactly `pfctl -vsr`; the agent adds up the packets of the `block` rules
   (rules in anchors aren't counted) and sends only the sum.
 
+Broadcasts are left out: on a home network they are other devices
+announcing themselves (Plex, UniFi discovery, printers), not anything aimed
+at the server. With ufw that is what it drops through its skip-to-policy
+chains (broadcasts, NetBIOS, SMB, DHCP). With pf, block rules aimed at
+broadcast addresses are skipped, so add this near the top of `pf.conf` on a
+machine on a LAN:
+
+    block drop in quick to { 255.255.255.255, (egress:broadcast) }
+
 The counters start at zero when the rules are reloaded (`ufw reload`,
 `pfctl -f`); the graph shows no value for that one run instead of a spike.
 

@@ -20,6 +20,12 @@ type Firewall struct {
 //
 // A packet counts for the last rule that matched it, so a block rule's
 // packets are the packets it blocked. ok is false if there were no rules.
+//
+// Block rules aimed at broadcast addresses are left out, so that a rule like
+//
+//	block drop in quick to { 255.255.255.255, (egress:broadcast) }
+//
+// keeps the LAN's chatter (Plex, UniFi discovery, ...) out of the count.
 func PfBlocked(out string) (blocked uint64, ok bool) {
 	inBlock := false
 	for _, line := range strings.Split(out, "\n") {
@@ -29,7 +35,7 @@ func PfBlocked(out string) (blocked uint64, ok bool) {
 		}
 		if !strings.HasPrefix(t, "[") {
 			ok = true
-			inBlock = strings.HasPrefix(t, "block ")
+			inBlock = strings.HasPrefix(t, "block ") && !broadcastRule(t)
 			continue
 		}
 		if !inBlock {
@@ -47,4 +53,14 @@ func PfBlocked(out string) (blocked uint64, ok bool) {
 		}
 	}
 	return blocked, ok
+}
+
+// broadcastRule reports whether a rule is aimed only at broadcast addresses.
+func broadcastRule(rule string) bool {
+	_, to, ok := strings.Cut(rule, " to ")
+	if !ok {
+		return false
+	}
+	f := strings.Fields(to)
+	return len(f) > 0 && (f[0] == "255.255.255.255" || strings.HasSuffix(f[0], ":broadcast)"))
 }
