@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.8"
+VERSION = "2.9"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -3087,7 +3087,8 @@ def active_graphs():
         for metric, _, title, _, _ in IKEA_METRICS:
             if os.path.exists(_ikea_rrd(metric)):
                 graphs.append((f"ikea-{metric}", title))
-    return graphs
+    seen = set()   # a graph shown on two pages (the Proxmox host's) is drawn once
+    return [g for g in graphs if not (g[0] in seen or seen.add(g[0]))]
 
 
 # -------------------------------------------------------------- rrdtool --

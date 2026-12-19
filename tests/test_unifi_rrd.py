@@ -2019,6 +2019,10 @@ for root, dirs, files in os.walk(src):
             self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
         self.assertEqual(check_graph(d.graph_defs("servers-uptime", "day")[1]), [])
         self.assertIn("pve-node-cpu-day.png", server)
+        proxmox = read(os.path.join(d.WEB_DIR, "proxmox.html"))
+        self.assertEqual(proxmox.count('src="pve-node-cpu-day.png'), 1)              # once per page
+        names = [n for n, _ in d.active_graphs()]
+        self.assertEqual(len(names), len(set(names)))
         self.assertIn("OpenBSD VM", read(os.path.join(d.WEB_DIR, "index.html")))
 
     def test_servers_nobody_polls_any_more_disappear(self):
