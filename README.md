@@ -58,10 +58,15 @@ pages.
 On the Debian server (Debian 12 or 13):
 
 ```
-git clone https://github.com/lindb88/UniFi-RRDtool.git
 su -                                   # become root (the dash matters)
-sh /home/YOU/UniFi-RRDtool/install.sh  # the folder you cloned into
+curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
+cd UniFi-RRDtool-hardening
+sh install.sh
 ```
+
+No git needed: that downloads the files as one archive (`wget -qO-` works
+instead of `curl -L`; on OpenBSD `ftp -o - URL | tar xzf -`). Or copy
+`UniFi-RRDtool.tar.gz` over with scp and unpack it with `tar xzf`.
 
 The installer asks for the router's address, the API key, a page title,
 your internet speed and (optionally) the IKEA hub. Make the API key first
@@ -74,7 +79,8 @@ certificate fingerprint, tests the connection, sets up cron and Apache, and
 draws the first graphs. It ends with a health check. At the end it prints
 the page address, e.g. `http://192.168.1.10/router/`.
 
-**Upgrading:** `git pull` in the folder, then run `install.sh` again. Your
+**Upgrading:** download the archive again the same way (into a new or
+empty folder), then run `install.sh` again. Your
 settings, API key, collected data and Apache config are kept. The new
 script is tested before it replaces the running one: if the test fails,
 the old version keeps running. The Apache config is only written on the
@@ -98,8 +104,8 @@ needs two runs (10 minutes) before it shows anything.
 ## Install on OpenBSD
 
 ```
-git clone https://github.com/lindb88/UniFi-RRDtool.git
-doas sh UniFi-RRDtool/install-openbsd.sh
+ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xzf -
+doas sh UniFi-RRDtool-hardening/install-openbsd.sh
 ```
 
 (To move an existing installation here with its history, see *Moving to
@@ -121,7 +127,7 @@ httpd can't limit by address the way Apache's `Require ip` does, so to keep
 the pages on your LAN, block port 80 from outside in `pf.conf`.
 
 Settings are in `/etc/unifi-rrd/unifi-rrd.conf`, as on Debian. Upgrade with
-`git pull` and running the installer again.
+downloading the archive again and running the installer again.
 
 ## A collector at home and the pages on a VPS
 
@@ -170,8 +176,8 @@ As root:
    from the Dashboard project), and export what wraith takes over:
 
    ```
-   cd /home/thunder/UniFi-RRDtool
-   git fetch && git checkout hardening && git pull
+   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
+   cd UniFi-RRDtool-hardening
    sh install.sh
    unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
    scp /root/unifi-rrd-export.tar.gz root@wraith:
@@ -180,8 +186,8 @@ As root:
 3. **On wraith:**
 
    ```
-   git clone -b hardening https://github.com/lindb88/UniFi-RRDtool.git
-   cd UniFi-RRDtool
+   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
+   cd UniFi-RRDtool-hardening
    sh install.sh --display --import /root/unifi-rrd-export.tar.gz
    ```
 
@@ -206,7 +212,7 @@ As root:
    and prints a line like
    `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@ghost'`.
 
-5. **On wraith:** run that line, in the UniFi-RRDtool folder. Then press
+5. **On wraith:** run that line, in the UniFi-RRDtool-hardening folder. Then press
    Enter on ghost: the installer tests a send, and from then on every run
    sends.
 
@@ -254,7 +260,7 @@ not shown, as for other servers.
 On the old server (ghost), as root:
 
 ```
-git pull && sh install.sh                       # takes over from the Dashboard project first, if it runs there
+sh install.sh                                   # the new version (see Install); takes over from the Dashboard first
 runuser -u unifi-rrd -- unifi-rrd.py --check    # VPS 1, VPS 2 and the prices should answer
 rm /etc/cron.d/unifi-rrd                        # stop collecting here
 unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
@@ -269,8 +275,8 @@ running poll to finish; data collected after it stays on the old server
 On the new server (OpenBSD), as root:
 
 ```
-git clone https://github.com/lindb88/UniFi-RRDtool.git
-doas sh UniFi-RRDtool/install-openbsd.sh --import /home/thunder/unifi-rrd-export.tar.gz
+ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xzf -
+doas sh UniFi-RRDtool-hardening/install-openbsd.sh --import /home/thunder/unifi-rrd-export.tar.gz
 ```
 
 `--import` restores every RRD from its dump with the new server's own
@@ -287,8 +293,8 @@ needed to build the agent):
 
 ```
 pkg_add go
-UniFi-RRDtool/agent/build.sh
-doas UniFi-RRDtool/agent/deploy-agent.sh -s ghost -t ghost thunder@ghost.lan
+UniFi-RRDtool-hardening/agent/build.sh
+doas UniFi-RRDtool-hardening/agent/deploy-agent.sh -s ghost -t ghost thunder@ghost.lan
 ```
 
 The id after `-s` must be the old server's short host name (the one

@@ -432,7 +432,7 @@ if [ "$ROLE" = collector ]; then
                 -C "$USER_NAME@$(hostname -s)"
         fi
         echo
-        echo "On the display machine, in the UniFi-RRDtool folder, as root, allow this collector:"
+        echo "On the display machine, in the folder with install.sh, as root, allow this collector:"
         echo
         echo "  sh install.sh --allow-collector '$(cat "$SSHDIR/id_ed25519.pub")'"
         echo
