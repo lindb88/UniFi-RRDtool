@@ -33,6 +33,7 @@ type Report struct {
 	Network       []NetIface `json:"network"`
 	Services      []Service  `json:"services"`
 	Web           []WebCount `json:"web"`
+	Firewall      *Firewall  `json:"firewall"`
 	Errors        []string   `json:"errors"`
 }
 
@@ -142,6 +143,7 @@ func Collect(cfg Config) *Report {
 		r.Services = append(r.Services, Service{Name: s.Name, State: state})
 	}
 	collectWeb(r, cfg)
+	collectFirewall(r)
 	return r
 }
 

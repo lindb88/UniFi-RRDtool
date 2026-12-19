@@ -107,6 +107,11 @@ reads `/var/www/logs/access.log` if it exists. `weblog <path> [domain]`
 names other logs; on OpenBSD they must be under `/var/www/logs`. Only
 the counts leave the machine.
 
+Blocked packets (OpenBSD): `firewall` in the report is `{"kind": "pf",
+"blocked": N}`, the packets of pf's `block` rules from `doas pfctl -vsr`
+(install-agent.sh adds the doas rule for exactly that command). Elsewhere
+it is `null`.
+
 ## OpenBSD: services and doas
 
 `rcctl check` normally works without root. If the dashboard shows a service

@@ -2266,8 +2266,8 @@ class WebTests(Base):
         opts, defs = self.m.web_defs("day")
         self.assertEqual(check_graph(defs), [])
         labels = [x.split(":")[2].strip() for x in defs if x.startswith("AREA:")]
-        self.assertEqual(labels, ["lindb.net (reaper)", "lindb.net (wraith)", "reaper.lindb.net",
-                                  "status.lindb.net"])
+        self.assertEqual(labels, ["lindb.net (reaper)", "lindb.net (wraith)", "reaper.lindb.net (reaper)",
+                                  "status.lindb.net (wraith)"])
         self.assertIn(("servers-web", "Web requests, all sites"), self.m.active_graphs())
 
     def test_display_shows_the_collectors_sites(self):
@@ -2281,7 +2281,7 @@ class WebTests(Base):
         self.m._save(os.path.join(home, "web-names.json"), {self.m._sds("w", "lindb.net"): "lindb.net"})
         opts, defs = self.m.web_defs("day")
         self.assertEqual(check_graph(defs), [])
-        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["lindb.net"])
+        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["lindb.net (ghost)"])
         self.assertIn("web.state", self.m.PUSH_EXCLUDE)
 
     def test_agent_counts(self):
@@ -2289,6 +2289,50 @@ class WebTests(Base):
                                       {"domain": "a.net", "requests": -3}])
         m, _ = self.m.machine_from_report("haunt", rep, None)
         self.assertEqual(m["web"], {"haunt.lan": 12, "x": 1})
+
+
+# ----------------------------------------------------------- firewall --
+
+class FirewallTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.m.FIREWALL_FILE = os.path.join(self.tmp, "blocked.json")
+
+    def count(self, n, age=0):
+        self.m._save(self.m.FIREWALL_FILE, {"kind": "ufw", "blocked": n, "time": time.time() - age})
+
+    def test_counts_this_machine(self):
+        self.count(100)
+        self.m.update_firewall()
+        time.sleep(1.05)
+        self.count(160)
+        self.m.update_firewall()
+        self.assertEqual([float(r["v"]["blocked"]) for r in self.rows(self.m._server_file("firewall.rrd"))], [100, 160])
+
+    def test_old_count_is_an_error(self):
+        self.count(5, age=3600)
+        with self.assertRaisesRegex(self.m.Fail, "60 minutes old"):
+            self.m.update_firewall()
+        self.assertFalse(os.path.exists(self.m._server_file("firewall.rrd")))
+
+    def test_one_graph_for_every_server(self):
+        self.m.SERVER_PAGE = 1
+        self.m._save(self.m._server_file("server-status.json"), {"host": "wraith"})
+        self.count(100)
+        self.m.update_firewall()
+        rep = dict(AGENT_REPORT, firewall={"kind": "pf", "blocked": 42})
+        m, _ = self.m.machine_from_report("vps2", rep, None)
+        self.assertEqual(m["blocked"], 42)
+        m["title"] = "reaper"
+        self.m.update_machine_rrds({"vps2": m})
+        opts, defs = self.m.firewall_defs("day")
+        self.assertEqual(check_graph(defs), [])
+        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["wraith", "reaper"])
+        self.assertIn(("servers-firewall", "Blocked packets, all servers"), self.m.active_graphs())
+
+    def test_agent_without_firewall(self):
+        m, _ = self.m.machine_from_report("vps2", dict(AGENT_REPORT), None)
+        self.assertIsNone(m["blocked"])
 
 
 # ------------------------------------------------ graph definitions --

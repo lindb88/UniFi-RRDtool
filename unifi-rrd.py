@@ -117,6 +117,10 @@ SITE_NAME = ""
 ROLE = "all"
 DATA_DIR = ""
 
+# Blocked packets on this machine, counted by root (firewall-count.sh from
+# /etc/cron.d/unifi-rrd); nothing is drawn if the file isn't there.
+FIREWALL_FILE = "/var/lib/unifi-rrd-firewall/blocked.json"
+
 # Web server access logs to count requests per domain in: empty = found by
 # itself (Apache's enabled sites, or OpenBSD httpd's access log); "off"; or
 # "path[=domain] ..." (with =domain, every line in that file counts for it).
@@ -157,7 +161,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.14"
+VERSION = "2.15"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1728,8 +1732,10 @@ def machine_from_report(title, rep, prev):
             d = web_domain(str(w["domain"])) or "other"
             if n is not None:
                 web[d] = web.get(d, 0) + n
+    fw = rep.get("firewall")
     machine = {
         "title": title, "host": str(rep.get("hostname") or "")[:100] or None, "web": web,
+        "blocked": cnt(fw.get("blocked")) if isinstance(fw, dict) else None,
         "os": " ".join(str(x) for x in (osi.get("name"), osi.get("version")) if x)[:60] or None,
         "error": None, "online": True, "uptime": cnt(rep.get("uptime_seconds")), "cpu": cpu,
         "load": num(load[0], 0) if load else None,
@@ -1850,6 +1856,8 @@ def update_machine_rrds(machines):
                 names[_sds("w", domain)] = domain
             if web:
                 update_dynamic_rrd(f("web"), web, "0:U", "DERIVE")
+            if m.get("blocked") is not None:   # since pf's rules were loaded
+                update_dynamic_rrd(f("firewall"), {"blocked": m["blocked"]}, "0:U", "DERIVE")
             _merge_names(_server_file(f"m-{mid}-names.json"), names)
         m["record"] = rec
         m["time"] = int(now)
@@ -2133,47 +2141,86 @@ def update_web():
         raise Fail("cannot read " + "; ".join(errors))
 
 
-def _web_sources():
-    """[(server, web RRD, names)] for every server that counts requests."""
+def _server_rrds(kind):
+    """[(server, RRD, names)] for every server that has a <kind> RRD: this
+    machine, the collector at home (on a display machine) and the polled
+    machines."""
     out = []
     sv = _load(_server_file("server-status.json"), {}) or {}
-    for label, path, names in [(sv.get("host") or "this server", _server_file("web.rrd"),
-                                _server_file("web-names.json"))] + (
-            [((home_machine() or {}).get("title") or "home", _home_file("web.rrd"), _home_file("web-names.json"))]
+    for label, path, names in [(sv.get("host") or "this server", _server_file(f"{kind}.rrd"),
+                                _server_file(f"{kind}-names.json"))] + (
+            [((home_machine() or {}).get("title") or "home", _home_file(f"{kind}.rrd"),
+              _home_file(f"{kind}-names.json"))]
             if ROLE == "display" else []) + [
-            (m.get("title") or mid, os.path.join(folder, f"m-{mid}-web.rrd"),
+            (m.get("title") or mid, os.path.join(folder, f"m-{mid}-{kind}.rrd"),
              os.path.join(folder, f"m-{mid}-names.json")) for _, folder, mid, m in polled_machines()]:
         if os.path.exists(path) and os.path.realpath(path) not in {os.path.realpath(p) for _, p, _ in out}:
             out.append((label, path, _load(names, {}) or {}))
     return out
 
 
+def _web_sources():
+    return _server_rrds("web")
+
+
+def _firewall_sources():
+    return _server_rrds("firewall")
+
+
+def _per_minute_defs(rows, what):
+    """Stacked areas, one per (label, RRD, DS) row, of a DERIVE counter in
+    per minute, with current, average, peak and total in the legend."""
+    d = ["COMMENT:" + " " * 30 + "  Current      Average         Peak        Total\\n"]
+    for i, (label, path, ds) in enumerate(rows):
+        q = path.replace(":", "\\:")
+        v = f"w{i}"
+        label = legend(label, 0)[:30]
+        d += [f"DEF:{v}r={q}:{ds}:AVERAGE", f"DEF:{v}x={q}:{ds}:MAX",
+              f"CDEF:{v}={v}r,60,*", f"CDEF:{v}m={v}x,60,*",
+              f"VDEF:{v}l={v},LAST", f"VDEF:{v}a={v},AVERAGE", f"VDEF:{v}p={v}m,MAXIMUM",
+              f"VDEF:{v}t={v}r,TOTAL",
+              f"AREA:{v}{DISK_COLORS[i % len(DISK_COLORS)]}C0:{label:<30}" + (":STACK" if i else ""),
+              f"GPRINT:{v}l:%7.1lf/min", f"GPRINT:{v}a:%7.1lf/min", f"GPRINT:{v}p:%7.1lf/min",
+              f"GPRINT:{v}t:%10.0lf\\n"]
+    if len(d) == 1:
+        d.append(f"COMMENT:No {what} counted yet\\n")
+    return ["--vertical-label", f"{what} per minute", "--lower-limit", "0"], d
+
+
 def web_defs(period):
-    """Requests per minute for every domain on every server, stacked."""
+    """Requests per minute for every site on every server, stacked; each
+    labelled with its server, so the same site on two servers is clear."""
     rows = []
     for server, path, names in _web_sources():
         for ds in _rrd_ds(path):
             if ds.startswith("w"):
                 rows.append((names.get(ds, ds), server, path, ds))
-    count = {}
-    for domain, *_ in rows:
-        count[domain] = count.get(domain, 0) + 1
     rows.sort(key=lambda r: (r[0] == "other", r[0], r[1]))
-    d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
-    for i, (domain, server, path, ds) in enumerate(rows):
-        q = path.replace(":", "\\:")
-        v = f"w{i}"
-        label = legend(f"{domain} ({server})" if count[domain] > 1 else domain, 0)[:24]
-        d += [f"DEF:{v}r={q}:{ds}:AVERAGE", f"DEF:{v}x={q}:{ds}:MAX",
-              f"CDEF:{v}={v}r,60,*", f"CDEF:{v}m={v}x,60,*",
-              f"VDEF:{v}l={v},LAST", f"VDEF:{v}a={v},AVERAGE", f"VDEF:{v}p={v}m,MAXIMUM",
-              f"VDEF:{v}t={v}r,TOTAL",
-              f"AREA:{v}{DISK_COLORS[i % len(DISK_COLORS)]}C0:{label:<24}" + (":STACK" if i else ""),
-              f"GPRINT:{v}l:%7.1lf/min", f"GPRINT:{v}a:%7.1lf/min", f"GPRINT:{v}p:%7.1lf/min",
-              f"GPRINT:{v}t:%10.0lf\\n"]
-    if len(d) == 1:
-        d.append("COMMENT:No requests counted yet\\n")
-    return ["--vertical-label", "requests per minute", "--lower-limit", "0"], d
+    return _per_minute_defs([(f"{dom} ({srv})", path, ds) for dom, srv, path, ds in rows], "requests")
+
+
+def firewall_defs(period):
+    """Packets the firewall blocked, per minute, one area per server."""
+    rows = [(server, path, "blocked") for server, path, _ in _firewall_sources() if "blocked" in _rrd_ds(path)]
+    return _per_minute_defs(rows, "packets")
+
+
+# Written by firewall-count.sh, as root, from /etc/cron.d/unifi-rrd.
+FIREWALL_MAX_AGE = 900
+
+
+def update_firewall():
+    rec = _load(FIREWALL_FILE, None)
+    if not isinstance(rec, dict):
+        raise Fail(f"cannot read {FIREWALL_FILE}")
+    age = time.time() - (num(rec.get("time"), 0) or 0)
+    if age > FIREWALL_MAX_AGE:
+        raise Fail(f"the count in {FIREWALL_FILE} is {age / 60:.0f} minutes old "
+                   "(is root's line in /etc/cron.d/unifi-rrd there?)")
+    n = cnt(rec.get("blocked"))
+    if n is None:
+        raise Fail(f"no count in {FIREWALL_FILE}")
+    update_dynamic_rrd(_server_file("firewall.rrd"), {"blocked": n}, "0:U", "DERIVE")
 
 
 def proxmox_host_graphs():
@@ -3375,6 +3422,8 @@ def active_graphs():
             graphs.append(("servers-net", "Network traffic, all servers"))
         if _web_sources():
             graphs.append(("servers-web", "Web requests, all sites"))
+        if _firewall_sources():
+            graphs.append(("servers-firewall", "Blocked packets, all servers"))
     if _shows("proxmox"):
         graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
     if ELECTRICITY_ZONE and os.path.exists(_el_rrd()):
@@ -3793,6 +3842,8 @@ def graph_defs(name, period="day"):
         return all_net_defs()
     if name == "servers-web":
         return web_defs(period)
+    if name == "servers-firewall":
+        return firewall_defs(period)
     if name.startswith(("server-", "m-", "h-", "hm-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
@@ -4072,7 +4123,7 @@ def graph_defs(name, period="day"):
 def _graph_prefix(name):
     """What the graph title starts with: the host for server graphs, nothing for
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
-    if name in ("servers-uptime", "servers-net", "servers-web", "electricity"):
+    if name in ("servers-uptime", "servers-net", "servers-web", "servers-firewall", "electricity"):
         return ""
     if name.startswith("pve-"):
         return "Proxmox "
@@ -4452,7 +4503,7 @@ def write_pages(status):
                 for prefix, _, mid, m in polled_machines()]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
                                  f'<h2 class="machine" id="this">{host}</h2>')]
-            combined = [g for g in graphs if g[0] in ("servers-uptime", "servers-net", "servers-web")]
+            combined = [g for g in graphs if g[0] in ("servers-uptime", "servers-net", "servers-web", "servers-firewall")]
             mine = [mine[0][:1] + (mine[0][1].split("<h2")[0],)] + combined + [
                 ("__html__", '<h2' + mine[0][1].split("<h2", 1)[1])]
             sections.append(("server", "Servers", "",
@@ -4730,7 +4781,7 @@ CONFIG_KEYS = {
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
     "ELECTRICITY_ZONE": str, "SITE_NAME": str,
-    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str, "WEB_LOGS": str,
+    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str, "WEB_LOGS": str, "FIREWALL_FILE": str,
 }
 
 
@@ -5534,6 +5585,8 @@ def run(graphs_only, health):
     if not graphs_only:
         if web_logs():
             step(health, "web logs", update_web)
+        if os.path.exists(FIREWALL_FILE):
+            step(health, "firewall", update_firewall)
         if SERVER_PAGE:
             step(health, "server", lambda: update_server_rrds(collect_server()))
             if MACHINES:

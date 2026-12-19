@@ -87,8 +87,8 @@ HOME_DATA=$DATA/home
 
 [ "$(id -u)" = 0 ] || die "run this as root: first 'su -' (with the dash), then 'sh $0'"
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
-[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
-    die "unifi-rrd.cron or an apache-unifi-rrd*.conf is missing next to install.sh"
+[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/firewall-count.sh" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
+    die "unifi-rrd.cron, firewall-count.sh or an apache-unifi-rrd*.conf is missing next to install.sh"
 
 if [ -n "$ALLOW_KEY" ]; then
     # On the display machine: let the collector at home send its data.
@@ -557,6 +557,9 @@ mv "$NEWBIN" "$BIN"
 echo "Installed $BIN"
 
 say "5/6  Cron job and Apache"
+install -d -m 755 -o root -g root /usr/local/lib/unifi-rrd
+install -m 755 -o root -g root "$HERE/firewall-count.sh" /usr/local/lib/unifi-rrd/firewall-count
+/usr/local/lib/unifi-rrd/firewall-count || echo "WARNING: could not count the firewall's blocked packets"
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
 APACHE_CONF=/etc/apache2/conf-available/unifi-rrd.conf
 SITE=$(setting SITE_NAME)

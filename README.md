@@ -487,6 +487,26 @@ rotated log is noticed and read from the start. `WEB_LOGS = off` in
 counts for that site; without it, each line begins with the site's name).
 Only the counts are kept: no addresses, paths or other parts of the lines.
 
+## Blocked packets
+
+The Servers page has one graph, *Blocked packets, all servers*: the packets
+each server's firewall dropped or rejected, per minute, stacked.
+
+- **Debian (ufw):** reading the firewall's counters needs root, so
+  `install.sh` installs `/usr/local/lib/unifi-rrd/firewall-count` and runs it
+  as root from `/etc/cron.d/unifi-rrd`, a minute before each run. It adds up
+  the packets counted by every filter chain whose policy is DROP (ufw's
+  "deny incoming") and by every DROP or REJECT rule, for IPv4 and IPv6, and
+  writes only that number to `/var/lib/unifi-rrd-firewall/blocked.json`. The
+  folder is root's, so `unifi-rrd` can read the number but can't make root
+  write anywhere else.
+- **OpenBSD (pf), through dashagent 0.11:** a doas rule allows `_dashboard`
+  exactly `pfctl -vsr`; the agent adds up the packets of the `block` rules
+  (rules in anchors aren't counted) and sends only the sum.
+
+The counters start at zero when the rules are reloaded (`ufw reload`,
+`pfctl -f`); the graph shows no value for that one run instead of a spike.
+
 ## Electricity prices (optional)
 
 An **Electricity** page with the Swedish spot price for your price area

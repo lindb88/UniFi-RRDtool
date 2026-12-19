@@ -28,6 +28,7 @@ func Sandbox(configPath string) error {
 		{rcctlPath, "x"},
 		{doasPath, "x"},
 		{syspatchPath, "x"},
+		{pfctlPath, "x"},
 		{"/bin/ksh", "x"}, // rcctl is a ksh script
 		{"/bin/sh", "x"},
 	}

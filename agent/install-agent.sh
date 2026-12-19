@@ -112,11 +112,13 @@ fi
 # --- update checks ----------------------------------------------------------
 case $os in
 OpenBSD)
-	# syspatch needs root. Allow exactly "syspatch -c" (list available
-	# patches) for _dashboard and nothing else; validate before writing.
-	rule='permit nopass _dashboard as root cmd /usr/sbin/syspatch args -c'
+	# syspatch and pfctl need root. Allow exactly "syspatch -c" (list
+	# available patches) and "pfctl -vsr" (the rules with their counters, for
+	# blocked packets) for _dashboard and nothing else; validate before writing.
+	for rule in 'permit nopass _dashboard as root cmd /usr/sbin/syspatch args -c' \
+		'permit nopass _dashboard as root cmd /sbin/pfctl args -vsr'; do
 	if [ -f /etc/doas.conf ] && grep -qxF "$rule" /etc/doas.conf; then
-		echo "doas rule for syspatch -c already present"
+		echo "doas rule already present: $rule"
 	else
 		tmp=$(mktemp)
 		if [ -f /etc/doas.conf ]; then cat /etc/doas.conf >"$tmp"; fi
@@ -133,6 +135,7 @@ OpenBSD)
 		fi
 		rm -f "$tmp"
 	fi
+	done
 	;;
 Linux)
 	# The agent can only see updates the local package lists know about.
