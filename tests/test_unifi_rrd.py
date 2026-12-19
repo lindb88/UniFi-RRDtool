@@ -2018,6 +2018,20 @@ for root, dirs, files in os.walk(src):
         for name in ("hm-obsd-cpu", "m-reaper-uptime", "hm-obsd-uptime"):
             self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
         self.assertEqual(check_graph(d.graph_defs("servers-uptime", "day")[1]), [])
+        # all servers' network traffic in one graph: in stacked above, out below
+        self.assertIn("servers-net-day.png", server)
+        self.assertLess(server.index("servers-net-day.png"), server.index('id="this"'))
+        opts, defs = d.graph_defs("servers-net", "day")
+        self.assertEqual(check_graph(defs), [])
+        areas = [x for x in defs if x.startswith("AREA:")]
+        labels = [a.split(":")[2].strip() for a in areas]
+        self.assertEqual(labels[:3], ["vps3", "ghost", "OpenBSD VM"])            # in: this, home, polled
+        self.assertNotIn(":STACK", areas[0])
+        self.assertTrue(all(a.endswith(":STACK") for a in areas[1:len(areas) // 2]))
+        outs = areas[len(areas) // 2:]
+        self.assertTrue(outs[0].split(":")[1].startswith("t0n"))               # out drawn negative
+        self.assertNotIn(":STACK", outs[0])                                       # stacks on itself, not on "in"
+        self.assertNotIn("pve", " ".join(defs))                                   # the Proxmox host is not added
         self.assertIn("pve-node-cpu-day.png", server)
         proxmox = read(os.path.join(d.WEB_DIR, "proxmox.html"))
         self.assertEqual(proxmox.count('src="pve-node-cpu-day.png'), 1)              # once per page

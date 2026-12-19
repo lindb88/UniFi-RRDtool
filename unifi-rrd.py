@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.9"
+VERSION = "2.10"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1882,6 +1882,53 @@ def all_uptime_defs():
     return ["--vertical-label", "days", "--lower-limit", "0", "--units-exponent", "0"], d
 
 
+def _net_sources():
+    """[(label, network RRD)] for every server, in the Servers page's order.
+    The Proxmox host is left out: its traffic includes its VMs'."""
+    out = []
+    for label, path, _ in _uptime_sources():
+        net = path[:-len("uptime.rrd")] + "net.rrd"
+        if os.path.exists(net) and _rrd_ds(net):
+            out.append((label, net))
+    return out
+
+
+def all_net_defs():
+    """Every server's network traffic in one graph: in above the line, out
+    below it, stacked, so the outline is the total. Each server's interfaces
+    are added up (data sources r... = in, t... = out)."""
+    d, ins, outs = [], [], []
+    for i, (label, path) in enumerate(_net_sources()):
+        q = path.replace(":", "\\:")
+        dss = _rrd_ds(path)
+        parts = {"r": [x for x in dss if x.startswith("r")], "t": [x for x in dss if x.startswith("t")]}
+        for way, names in parts.items():
+            if not names:
+                continue
+            v = f"{way}{i}"
+            for j, ds in enumerate(names):
+                d += [f"DEF:{v}a{j}={q}:{ds}:AVERAGE", f"DEF:{v}m{j}={q}:{ds}:MAX"]
+            add = lambda kind: ",".join([f"{v}{kind}0"] + [f"{v}{kind}{j},ADDNAN" for j in range(1, len(names))])  # noqa: E731
+            d += [f"CDEF:{v}={add('a')},8,*", f"CDEF:{v}x={add('m')},8,*",
+                  f"CDEF:{v}g={add('a')},1000000000,/",
+                  f"VDEF:{v}l={v},LAST", f"VDEF:{v}v={v},AVERAGE", f"VDEF:{v}p={v}x,MAXIMUM",
+                  f"VDEF:{v}t={v}g,TOTAL"]
+            if way == "t":
+                d.append(f"CDEF:{v}n={v},-1,*")
+            (ins if way == "r" else outs).append((v, label, PORT_COLORS[i % len(PORT_COLORS)]))
+    if not ins and not outs:
+        return ["--vertical-label", "bits per second"], ["COMMENT:No data yet\\n"]
+    for title, rows, neg in (("In", ins, False), ("Out (below the line)", outs, True)):
+        d.append(f"COMMENT:{title:<26}Current      Average         Peak        Total\\n")
+        for k, (v, label, col) in enumerate(rows):
+            d += [f"AREA:{v}{'n' if neg else ''}{col}{'90' if neg else 'D0'}:{legend(label, 0)[:24]:<24}"
+                  + (":STACK" if k else ""),
+                  f"GPRINT:{v}l:%7.2lf %sb/s", f"GPRINT:{v}v:%7.2lf %sb/s",
+                  f"GPRINT:{v}p:%7.2lf %sb/s", f"GPRINT:{v}t:%8.2lf GB\\n"]
+    d.append(f"HRULE:0{DARK}")
+    return ["--vertical-label", "bits per second", "--base", "1000"], d
+
+
 def proxmox_host_graphs():
     """The Proxmox host(s) as servers: a status box per host from the API,
     then the host graphs (the same as on the Proxmox page)."""
@@ -3077,6 +3124,8 @@ def active_graphs():
         graphs += [g for g in machine_graphs() if g[0] != "__html__"]
         if len(_uptime_sources()) > 1:
             graphs.append(("servers-uptime", "Uptime, all servers"))
+        if len(_net_sources()) > 1:
+            graphs.append(("servers-net", "Network traffic, all servers"))
     if _shows("proxmox"):
         graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
     if ELECTRICITY_ZONE and os.path.exists(_el_rrd()):
@@ -3490,6 +3539,8 @@ def graph_defs(name, period="day"):
         return pve_graph_defs(name, period)
     if name == "servers-uptime":
         return all_uptime_defs()
+    if name == "servers-net":
+        return all_net_defs()
     if name.startswith(("server-", "m-", "h-", "hm-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
@@ -3769,7 +3820,7 @@ def graph_defs(name, period="day"):
 def _graph_prefix(name):
     """What the graph title starts with: the host for server graphs, nothing for
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
-    if name in ("servers-uptime", "electricity"):
+    if name in ("servers-uptime", "servers-net", "electricity"):
         return ""
     if name.startswith("pve-"):
         return "Proxmox "
@@ -4146,7 +4197,7 @@ def write_pages(status):
                 for prefix, _, mid, m in polled_machines()]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
                                  f'<h2 class="machine" id="this">{host}</h2>')]
-            combined = [g for g in graphs if g[0] == "servers-uptime"]
+            combined = [g for g in graphs if g[0] in ("servers-uptime", "servers-net")]
             mine = [mine[0][:1] + (mine[0][1].split("<h2")[0],)] + combined + [
                 ("__html__", '<h2' + mine[0][1].split("<h2", 1)[1])]
             sections.append(("server", "Servers", "",
