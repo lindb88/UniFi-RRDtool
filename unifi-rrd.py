@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.11"
+VERSION = "2.12"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1282,7 +1282,6 @@ def server_html():
     if not sv:
         return ""
     used, total = sv.get("mem") or (None, None)
-    root = (sv.get("disks") or {}).get("/") or next(iter((sv.get("disks") or {}).values()), None)
     temps = sv.get("temps") or {}
     rec = sv.get("record") or {}
     tiles = [("Uptime", fmt_uptime(sv.get("uptime")) or "?",
@@ -1290,8 +1289,7 @@ def server_html():
              ("CPU", f"{sv['cpu']:.0f}%" if sv.get("cpu") is not None else "?", "in use"),
              ("Memory", f"{used / total * 100:.0f}%" if used and total else "?",
               f"{used / 1e9:.1f} of {total / 1e9:.1f} GB" if used and total else ""),
-             ("Disk", f"{root[0] / root[1] * 100:.0f}%" if root and root[1] else "?",
-              f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[1] else "")]
+             disk_tile(sv.get("disks"))]
     if temps:
         hot = max(temps.items(), key=lambda kv: kv[1])
         tiles.append(("Hottest", f"{hot[1]:.0f}°C", sensor_name(hot[0])))
@@ -1842,9 +1840,51 @@ def update_machine_rrds(machines):
     _save(_server_file("machines.json"), {"machines": machines, "order": list(machines), "records": records})
 
 
+def disk_summary(disks):
+    """(percent, used, total, fullest mount, its percent) over all of a
+    server's partitions, or None. OpenBSD splits a disk into many
+    partitions, so "/" alone is a small part of it."""
+    items = []
+    for mount, v in (disks or {}).items():
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            u, t = num(v[0], 0), num(v[1], 0)
+            if u is not None and t:
+                items.append((mount, u, t))
+    if not items:
+        return None
+    used, total = sum(i[1] for i in items), sum(i[2] for i in items)
+    mount, u, t = max(items, key=lambda i: (i[1] / i[2], i[0]))
+    return used / total * 100, used, total, mount, u / t * 100
+
+
+def _gb(b):
+    return f"{b / 1e9:.1f}" if b < 10e9 else f"{b / 1e9:.0f}"
+
+
+DISK_FULL = 80   # % a single partition is named at
+
+
+def disk_tile(disks):
+    sm = disk_summary(disks)
+    if not sm:
+        return ("Disk", "?", "")
+    pct, used, total, mount, full = sm
+    note = f"{_gb(used)} of {_gb(total)} GB used"
+    if full >= DISK_FULL and len(disks) > 1:
+        note += f" · {mount} {full:.0f}% full"
+    return ("Disk", f"{pct:.0f}%", note)
+
+
+def disk_bit(disks):
+    sm = disk_summary(disks)
+    if not sm:
+        return ""
+    pct, _, _, mount, full = sm
+    return f"disk {pct:.0f}%" + (f" ({mount} {full:.0f}%)" if full >= DISK_FULL and len(disks) > 1 else "")
+
+
 def machine_html(mid, m):
     used, total = m.get("mem") or (None, None)
-    root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
     rec = m.get("record") or {}
     if not m.get("online"):   # the reason is in the log and --health, not on the (maybe public) page
         tiles = [("Status", "Offline", "not reachable at the last poll")]
@@ -1855,8 +1895,7 @@ def machine_html(mid, m):
                   f"load {m['load']:.2f}" if isinstance(m.get("load"), (int, float)) else ""),
                  ("Memory", f"{used / total * 100:.0f}%" if used and total else "?",
                   f"{used / 1e9:.1f} of {total / 1e9:.1f} GB" if used and total else ""),
-                 ("Disk", f"{root[0] / root[1] * 100:.0f}%" if root and root[0] is not None and root[1] else "?",
-                  f"{root[0] / 1e9:.0f} of {root[1] / 1e9:.0f} GB used" if root and root[0] is not None and root[1] else "")]
+                 disk_tile(m.get("disks"))]
     sub = " · ".join(x for x in (m.get("host"), m.get("os")) if x)
     extra = []
     if m.get("online") and m.get("services"):
@@ -4151,12 +4190,11 @@ def overview_html(sections):
         sv = _load(_server_file("server-status.json"), {})
         if sv:
             used, total = sv.get("mem") or (None, None)
-            root = (sv.get("disks") or {}).get("/") or next(iter((sv.get("disks") or {}).values()), None)
             hot = max((sv.get("temps") or {}).values(), default=None)
             bits = [f"up {fmt_uptime(sv.get('uptime'))}",
                     f"CPU {sv['cpu']:.0f}%" if sv.get("cpu") is not None else "",
                     f"mem {used / total * 100:.0f}%" if used and total else "",
-                    f"disk {root[0] / root[1] * 100:.0f}%" if root and root[1] else "",
+                    disk_bit(sv.get("disks")),
                     f"{hot:.0f}°C" if hot is not None else ""]
             rows.append(('<i class="dot ok"></i>' + e(sv.get("host") or "This server"),
                          " · ".join(b for b in bits if b)))
@@ -4167,11 +4205,10 @@ def overview_html(sections):
                              '<span class="bad">Offline</span>'))
                 continue
             used, total = m.get("mem") or (None, None)
-            root = (m.get("disks") or {}).get("/") or next(iter((m.get("disks") or {}).values()), None)
             bits = [f"up {fmt_uptime(m.get('uptime'))}" if m.get("uptime") else "",
                     f"CPU {m['cpu']:.0f}%" if m.get("cpu") is not None else "",
                     f"mem {used / total * 100:.0f}%" if used and total else "",
-                    f"disk {root[0] / root[1] * 100:.0f}%" if root and root[0] is not None and root[1] else ""]
+                    disk_bit(m.get("disks"))]
             rows.append(('<i class="dot ok"></i>' + e(m.get("title") or mid), " · ".join(b for b in bits if b)))
         cards.append(_card("Servers", _page_name("server"), rows))
 

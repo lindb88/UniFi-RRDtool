@@ -1758,6 +1758,21 @@ cat "$f"
         self.assertIn("500 MB", text)
         self.assertIn("COMMENT:Nearly empty, not drawn\\: /tmp, /home\\n", defs)
 
+    def test_disk_box_counts_every_partition(self):
+        # reaper: OpenBSD, "/" is a small part of the disk
+        disks = {"/": [0.114e9, 1e9], "/usr": [3.44e9, 6e9], "/usr/local": [1.65e9, 10e9],
+                 "/home": [0.18e9, 20e9], "/tmp": [0, 2e9], "/var": [0.11e9, 3e9]}
+        tile = self.m.disk_tile(disks)
+        self.assertEqual(tile, ("Disk", "13%", "5.5 of 42 GB used"))
+        disks["/var"] = [2.7e9, 3e9]
+        self.assertIn("/var 90% full", self.m.disk_tile(disks)[2])
+        self.assertEqual(self.m.disk_bit({"/": [0.1e9, 1e9]}), "disk 10%")
+        self.assertEqual(self.m.disk_tile({}), ("Disk", "?", ""))
+        self.assertEqual(self.m.disk_tile({"/": [None, 1e9]}), ("Disk", "?", ""))
+        h = self.m.machine_html("x", {"title": "reaper", "online": True, "uptime": 1, "cpu": 1.0,
+                                      "mem": [1e9, 2e9], "disks": disks})
+        self.assertIn("of 42 GB used", h)
+
     def test_graphs_and_history_names_are_unchanged(self):
         dest = "_dashboard@wraith.example"
         self.run_machines()
