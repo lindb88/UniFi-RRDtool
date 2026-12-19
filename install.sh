@@ -561,6 +561,12 @@ install -d -m 755 -o root -g root /usr/local/lib/unifi-rrd
 install -m 755 -o root -g root "$HERE/firewall-count.sh" /usr/local/lib/unifi-rrd/firewall-count
 /usr/local/lib/unifi-rrd/firewall-count || echo "WARNING: could not count the firewall's blocked packets"
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
+if [ "$ROLE" = display ]; then
+    # The collector runs on :00, :05, ... and sends its data a few seconds
+    # later: run a minute after it, so the pages show its newest data.
+    sed -i -e 's|^\*/5 \* \* \* \* unifi-rrd |1-59/5 * * * * unifi-rrd |' \
+        -e 's|^4-59/5 \* \* \* \* root |*/5 * * * * root |' /etc/cron.d/unifi-rrd
+fi
 APACHE_CONF=/etc/apache2/conf-available/unifi-rrd.conf
 SITE=$(setting SITE_NAME)
 # Requests per site: a log of only the site name each request asked for.
