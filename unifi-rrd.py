@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.10"
+VERSION = "2.11"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1398,6 +1398,18 @@ def _graph_source(name):
             _load(os.path.join(folder, f"m-{mid}-names.json"), {}), m.get("record") or {})
 
 
+def _graph_disks(name):
+    """{mount: [used, total]} now, for a server's disk graph."""
+    if name.startswith("server-"):
+        sv = _load(_server_file("server-status.json"), {})
+    elif name.startswith("h-"):
+        sv = _load(_home_file("server-status.json"), {})
+    else:
+        sv = _polled_graph(name)[2]
+    disks = (sv or {}).get("disks") if isinstance(sv, dict) else None
+    return disks if isinstance(disks, dict) else {}
+
+
 def server_graph_defs(name):
     kind, path, names, rec = _graph_source(name)
     q = path.replace(":", "\\:")
@@ -1438,12 +1450,30 @@ def server_graph_defs(name):
             f"LINE1.5:t{GREY}:Total ", "GPRINT:tl:%7.1lf %sB\\n"]
     sources = _rrd_ds(path)
     if kind == "disk":
-        d = ["COMMENT:                          Used now   Average\\n"]
-        for i, ds in enumerate(sources):
-            label = legend(names.get(ds, ds), 0)[:24]
+        # Fullest first, each with its size; nearly empty partitions (OpenBSD
+        # has many: /tmp, /usr/obj, /usr/src...) are listed, not drawn on the
+        # bottom line on top of each other.
+        now = _graph_disks(name)
+        rows = []
+        for ds in sources:
+            mount = names.get(ds, ds)
+            v = now.get(mount)
+            used, total = (num(v[0], 0), num(v[1], 0)) if isinstance(v, list) and len(v) >= 2 else (None, None)
+            pct = used / total * 100 if used is not None and total else None
+            rows.append((ds, mount, pct, total))
+        rows.sort(key=lambda r: (-(r[2] if r[2] is not None else 101), r[1]))
+        shown = [r for r in rows if r[2] is None or r[2] >= 1]
+        empty = [r[1] for r in rows if r[2] is not None and r[2] < 1]
+        d = ["COMMENT:                          Used now   Average       Size\\n"]
+        for i, (ds, mount, pct, total) in enumerate(shown):
+            label = legend(mount, 0)[:24]
+            size = f"{(fmt_bytes(total) if total >= 1e9 else f'{total / 1e6:.0f} MB'):>10}" if total else ""
             d += [f"DEF:{ds}={q}:{ds}:AVERAGE", f"VDEF:{ds}l={ds},LAST", f"VDEF:{ds}a={ds},AVERAGE",
-                  f"LINE2:{ds}{PORT_COLORS[i % len(PORT_COLORS)]}:{label:<24}",
-                  f"GPRINT:{ds}l:%7.1lf%%", f"GPRINT:{ds}a:%7.1lf%%\\n"]
+                  f"LINE2:{ds}{DISK_COLORS[i % len(DISK_COLORS)]}:{label:<24}",
+                  f"GPRINT:{ds}l:%7.1lf%%", f"GPRINT:{ds}a:%7.1lf%%",
+                  f"COMMENT:{legend(size, 0)}\\n"]
+        if empty:
+            d.append("COMMENT:Nearly empty, not drawn\\: " + legend(", ".join(empty), 0)[:180] + "\\n")
         return ["--vertical-label", "percent used", "--lower-limit", "0",
                 "--upper-limit", "100", "--rigid"], d
     if kind == "net":
@@ -3492,6 +3522,7 @@ YELLOW = "#CA8A04"
 RED, DARK = "#DC2626", "#111827"
 PORT_COLORS = ["#2563EB", "#16A34A", "#EA580C", "#9333EA", "#0891B2",
                "#DB2777", "#CA8A04", "#4B5563"]
+DISK_COLORS = PORT_COLORS + ["#DC2626", "#65A30D", "#7C3AED", "#0D9488", "#C026D3", "#92400E"]
 
 
 def _speed_defs():

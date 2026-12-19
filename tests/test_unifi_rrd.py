@@ -1740,6 +1740,24 @@ cat "$f"
         self.m.collect_ssh_machines(commit=False)
         self.assertEqual(set(os.listdir(self.data)), before)
 
+    def test_disk_graph_is_sorted_sized_and_skips_empty_partitions(self):
+        rep = dict(AGENT_REPORT, disks=[
+            {"mount": m, "total_bytes": t, "used_bytes": u} for m, t, u in (
+                ("/", 1e9, 0.14e9), ("/usr", 6e9, 2.6e9), ("/tmp", 2e9, 1e5), ("/home", 50e9, 0),
+                ("/usr/local", 10e9, 0.7e9), ("/boot/efi", 0.5e9, 0.04e9))])
+        self.report("_dashboard@wraith.example", rep)
+        self.run_machines()
+        opts, defs = self.m.graph_defs("m-vps1-disk", "day")
+        self.assertEqual(check_graph(defs), [])
+        lines = [x.split(":")[2].strip() for x in defs if x.startswith("LINE2:")]
+        self.assertEqual(lines, ["/usr", "/", "/boot/efi", "/usr/local"])      # fullest first
+        colours = [x.split(":")[1][-7:] for x in defs if x.startswith("LINE2:")]
+        self.assertEqual(len(colours), len(set(colours)))
+        text = " ".join(defs)
+        self.assertIn("6.0 GB", text)
+        self.assertIn("500 MB", text)
+        self.assertIn("COMMENT:Nearly empty, not drawn\\: /tmp, /home\\n", defs)
+
     def test_graphs_and_history_names_are_unchanged(self):
         dest = "_dashboard@wraith.example"
         self.run_machines()
