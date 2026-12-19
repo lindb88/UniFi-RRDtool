@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.7"
+VERSION = "2.8"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1318,15 +1318,36 @@ def machine_groups():
     return out
 
 
+MACHINE_STALE = 3600   # a list nobody has updated for an hour: its poller stopped
+
+
 def polled_machines():
-    """[(graph prefix, folder, id, machine)] in the order shown."""
+    """[(graph prefix, folder, id, machine)] in the order shown. Every poll
+    stamps each machine, also one that is offline; a machine without a recent
+    stamp is no longer polled by anyone and is left out."""
     out = []
+    now = time.time()
     for prefix, folder, saved in machine_groups():
         for mid in saved.get("order") or []:
             m = (saved.get("machines") or {}).get(mid)
-            if isinstance(m, dict):
+            if isinstance(m, dict) and now - (num(m.get("time")) or 0) <= MACHINE_STALE:
                 out.append((prefix, folder, mid, m))
     return out
+
+
+def retire_machines():
+    """No MACHINE lines (any more): empty the list of polled machines, so it
+    isn't shown, or sent to a display machine, as if they were still polled.
+    Their uptime records and RRD files stay."""
+    path = _server_file("machines.json")
+    saved = _load(path, None)
+    if isinstance(saved, dict) and saved.get("order"):
+        records = saved.get("records") or {}
+        for mid, m in (saved.get("machines") or {}).items():
+            if isinstance(m, dict) and m.get("record"):
+                records.setdefault(mid, m["record"])
+        _save(path, {"machines": {}, "order": [], "records": records})
+        log.info("no MACHINE lines: emptied the list of polled machines (%s)", ", ".join(saved["order"]))
 
 
 def _polled_graph(name):
@@ -5210,6 +5231,8 @@ def run(graphs_only, health):
                 step(health, "machines", update_ssh_machines)
             elif _dashboard_dir():
                 step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))
+            else:
+                retire_machines()
         if ELECTRICITY_ZONE:
             step(health, "electricity", update_electricity)
     if ROLE == "collector":   # the display machine draws the graphs and pages

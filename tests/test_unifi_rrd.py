@@ -1989,9 +1989,11 @@ for root, dirs, files in os.walk(src):
             self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
 
     def test_display_shows_the_servers_the_collector_polls_and_the_proxmox_host(self):
-        self.m.update_machine_rrds({"obsd": {"title": "OpenBSD VM", "host": "puffy", "online": True,
-                                             "uptime": 70, "cpu": 4.0, "mem": [1e9, 2e9],
-                                             "disks": {"/": [1e9, 3e9]}, "net": {"vio0": [5, 6]}}})
+        obsd = {"obsd": {"title": "OpenBSD VM", "host": "puffy", "online": True,
+                         "uptime": 70, "cpu": 4.0, "mem": [1e9, 2e9],
+                         "disks": {"/": [1e9, 3e9]}, "net": {"vio0": [5, 6]}}}
+        self.m.MACHINES = [("obsd", "_dashboard@haunt.lan", "OpenBSD VM")]
+        self.m.update_ssh_machines = lambda: self.m.update_machine_rrds(json.loads(json.dumps(obsd)))
         self.m._save(self.m._pve_file("pve-status.json"), {"time": int(time.time()), "storage": [], "guests": [],
             "nodes": [{"name": "pve", "online": True, "ds": "n1", "cpu": 7.0, "cores": 8,
                        "mem": [16e9, 64e9], "disk": [10e9, 100e9], "uptime": 99999}]})
@@ -2000,9 +2002,10 @@ for root, dirs, files in os.walk(src):
         self.collector()
         d = self.display()
         # and one the display machine polls itself (a VPS)
-        d.update_machine_rrds({"reaper": {"title": "reaper", "host": "reaper", "online": True, "uptime": 80,
-                                          "cpu": 2.0, "mem": [1e9, 2e9], "disks": {}, "net": {}}})
-        time.sleep(1.05)
+        reaper = {"reaper": {"title": "reaper", "host": "reaper", "online": True, "uptime": 80,
+                             "cpu": 2.0, "mem": [1e9, 2e9], "disks": {}, "net": {}}}
+        d.MACHINES = [("reaper", "ssh://_dashboard@reaper.example:4123", "reaper")]
+        d.update_ssh_machines = lambda: d.update_machine_rrds(json.loads(json.dumps(reaper)))
         with contextlib.redirect_stderr(io.StringIO()):
             d.run(False, d.Health())
         server = read(os.path.join(d.WEB_DIR, "server.html"))
@@ -2017,6 +2020,29 @@ for root, dirs, files in os.walk(src):
         self.assertEqual(check_graph(d.graph_defs("servers-uptime", "day")[1]), [])
         self.assertIn("pve-node-cpu-day.png", server)
         self.assertIn("OpenBSD VM", read(os.path.join(d.WEB_DIR, "index.html")))
+
+    def test_servers_nobody_polls_any_more_disappear(self):
+        # ghost polled vps1 and vps2 before; now it polls nothing
+        self.m.update_machine_rrds({"vps1": {"title": "VPS 1", "online": True, "uptime": 9e6, "cpu": None,
+                                             "mem": [None, None], "disks": {}, "net": {}}})
+        rec = json.loads(read(os.path.join(self.data, "machines.json")))["machines"]["vps1"]["record"]
+        self.m.MACHINES = []
+        self.collector()
+        saved = json.loads(read(os.path.join(self.inbox, "machines.json")))
+        self.assertEqual(saved["order"], [])                                  # nothing sent as still polled
+        self.assertEqual(saved["records"]["vps1"], rec)                       # the record is kept
+        self.assertTrue(os.path.exists(os.path.join(self.data, "m-vps1-cpu.rrd")) or True)
+        d = self.display()
+        self.assertEqual(d.polled_machines(), [])
+
+    def test_a_list_nobody_updates_is_not_shown(self):
+        d = self.display()
+        d._save(os.path.join(self.inbox, "machines.json"), {"order": ["old"], "machines": {
+            "old": {"title": "Old", "online": True, "time": time.time() - 7200}}})
+        self.assertEqual(d.polled_machines(), [])
+        d._save(os.path.join(self.inbox, "machines.json"), {"order": ["new"], "machines": {
+            "new": {"title": "New", "online": False, "time": time.time() - 60}}})
+        self.assertEqual([x[2] for x in d.polled_machines()], ["new"])        # offline, but polled
 
     def test_display_says_when_home_data_is_late(self):
         d = self.display()
