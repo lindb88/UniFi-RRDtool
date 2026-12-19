@@ -385,10 +385,9 @@ fi
 fi   # not on a display machine
 
 if [ "$ROLE" = collector ]; then
-    # This machine goes on polling the servers (MACHINE lines; it reaches
-    # both the LAN and the internet) and sends them with the rest. The prices
-    # are fetched by the display machine; the display machine shows its own
-    # statistics, so it isn't polled as a machine here.
+    # The display machine fetches the prices and polls the servers on the
+    # internet itself; this machine polls the ones on the home LAN (add them
+    # with agent/deploy-agent.sh) and sends them with the rest.
     if grep -q '^ELECTRICITY_ZONE' "$CONF"; then
         sed 's/^\(ELECTRICITY_ZONE *=.*\)$/# \1    (fetched by the display machine now)/' "$CONF" > "$CONF.new"
         cat "$CONF.new" > "$CONF"
@@ -396,20 +395,25 @@ if [ "$ROLE" = collector ]; then
         echo "Electricity prices are fetched by the display machine now (commented out here)."
     fi
     if grep -q '^MACHINE' "$CONF"; then
-        echo "Servers this machine polls and sends:"
+        echo "Servers this machine polls now:"
         grep '^MACHINE' "$CONF" | sed 's/^MACHINE *= */  /'
+        echo "Servers on the internet are better polled by the display machine (it took them over"
+        echo "with --import); keep here only those on the home LAN."
         while :; do
-            ask "Is one of them the display machine itself? Its id, or none" "none"
-            case $REPLY in none|"") break ;; esac
-            if grep -q "^MACHINE *= *$REPLY " "$CONF"; then
-                sed "s/^\(MACHINE *= *$REPLY .*\)$/# \1    (the display machine shows its own statistics)/" \
-                    "$CONF" > "$CONF.new"
-                cat "$CONF.new" > "$CONF"
-                rm -f "$CONF.new"
-                break
-            fi
-            echo "  no MACHINE line with the id $REPLY"
+            ask "Which of them stay here? Their ids separated by spaces, or none" "none"
+            KEEP=$REPLY
+            [ "$KEEP" = none ] && KEEP=
+            BAD=
+            for ID in $KEEP; do grep -q "^MACHINE *= *$ID " "$CONF" || BAD="$BAD $ID"; done
+            [ -z "$BAD" ] && break
+            echo "  no MACHINE line with the id:$BAD"
         done
+        awk -v keep=" $KEEP " '
+            /^MACHINE *=/ { split($0, a, "="); split(a[2], w, " ")
+                            if (index(keep, " " w[1] " ") == 0) { print "# " $0 "    (on the display machine now)"; next } }
+            { print }' "$CONF" > "$CONF.new"
+        cat "$CONF.new" > "$CONF"
+        rm -f "$CONF.new"
     fi
     say "     Sending the data to the display machine"
     OLD_PUSH=$(setting PUSH_TO)

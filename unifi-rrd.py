@@ -152,7 +152,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.6"
+VERSION = "2.7"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1305,10 +1305,38 @@ SERVER_GRAPHS = [("server-uptime", "Uptime"), ("server-cpu", "CPU"), ("server-me
                  ("server-net", "Network traffic"), ("server-temp", "Temperature")]
 
 
-def _machine_file(name):
-    """A polled machine's file (m-<id>-*, machines.json) for the pages. On a
-    display machine those come from the collector, which polls the servers."""
-    return os.path.join(os.path.dirname(RRD_FILE) if ROLE == "display" else _own_dir(), name)
+def machine_groups():
+    """[(graph prefix, folder, machines.json)] of polled servers: on a display
+    machine first those the collector at home polls (on the LAN; "hm-"
+    graphs), then those this machine polls itself ("m-" graphs)."""
+    groups = [("hm", os.path.dirname(RRD_FILE))] if ROLE == "display" else []
+    groups.append(("m", _own_dir()))
+    out = []
+    for prefix, folder in groups:
+        saved = _load(os.path.join(folder, "machines.json"), {})
+        out.append((prefix, folder, saved if isinstance(saved, dict) else {}))
+    return out
+
+
+def polled_machines():
+    """[(graph prefix, folder, id, machine)] in the order shown."""
+    out = []
+    for prefix, folder, saved in machine_groups():
+        for mid in saved.get("order") or []:
+            m = (saved.get("machines") or {}).get(mid)
+            if isinstance(m, dict):
+                out.append((prefix, folder, mid, m))
+    return out
+
+
+def _polled_graph(name):
+    """"hm-haunt-cpu" -> (folder, "haunt", machine), for the graph code."""
+    prefix, rest = name.split("-", 1)
+    mid = rest.rsplit("-", 1)[0]
+    for p, folder, saved in machine_groups():
+        if p == prefix:
+            return folder, mid, ((saved.get("machines") or {}).get(mid) or {})
+    return _own_dir(), mid, {}
 
 
 def _home_file(name):
@@ -1341,13 +1369,12 @@ def _graph_source(name):
         sv = _load(_home_file("server-status.json"), {}) or {}
         return (kind, _home_file(f"server-{kind}.rrd"), _load(_home_file("server-names.json"), {}),
                 sv.get("record") or {})
-    path = (_machine_file if name.startswith("m-") else _server_file)(name + ".rrd")
     if name.startswith("server-"):
-        return (kind, path, _load(_server_file("server-names.json"), {}),
+        return (kind, _server_file(name + ".rrd"), _load(_server_file("server-names.json"), {}),
                 (_load(_server_file("server-status.json"), {}) or {}).get("record") or {})
-    mid = name[2:].rsplit("-", 1)[0]
-    status = _load(_machine_file("machines.json"), {}).get("machines", {}).get(mid, {})
-    return kind, path, _load(_machine_file(f"m-{mid}-names.json"), {}), status.get("record") or {}
+    folder, mid, m = _polled_graph(name)
+    return (kind, os.path.join(folder, f"m-{mid}-{kind}.rrd"),
+            _load(os.path.join(folder, f"m-{mid}-names.json"), {}), m.get("record") or {})
 
 
 def server_graph_defs(name):
@@ -1812,11 +1839,9 @@ def _uptime_sources():
     hm = home_machine()
     if hm:
         out.append((hm["title"], _home_file("server-uptime.rrd"), hm["record"]))
-    saved = _load(_machine_file("machines.json"), {})
-    for mid in saved.get("order") or []:
-        path = _machine_file(f"m-{mid}-uptime.rrd")
+    for prefix, folder, mid, m in polled_machines():
+        path = os.path.join(folder, f"m-{mid}-uptime.rrd")
         if os.path.exists(path):
-            m = (saved.get("machines") or {}).get(mid) or {}
             out.append((m.get("title") or mid, path, m.get("record") or {}))
     return out
 
@@ -1859,7 +1884,6 @@ def proxmox_host_graphs():
 
 def machine_graphs():
     """[(graph name, label)] per machine, with an HTML heading first."""
-    saved = _load(_machine_file("machines.json"), {})
     out = []
     hm = home_machine()
     if hm:   # the collector at home, with the temperatures it measures itself
@@ -1868,14 +1892,11 @@ def machine_graphs():
             if os.path.exists(_home_file(f"server-{kind}.rrd")):
                 out.append((f"h-{kind}", label))
     out += proxmox_host_graphs()
-    for mid in saved.get("order") or []:
-        m = (saved.get("machines") or {}).get(mid)
-        if not m:
-            continue
-        out.append(("__html__", machine_html(mid, m)))
+    for prefix, folder, mid, m in polled_machines():
+        out.append(("__html__", machine_html(f"{prefix}-{mid}", m)))
         for kind, label in MACHINE_GRAPHS:
-            if os.path.exists(_machine_file(f"m-{mid}-{kind}.rrd")):
-                out.append((f"m-{mid}-{kind}", label))
+            if os.path.exists(os.path.join(folder, f"m-{mid}-{kind}.rrd")):
+                out.append((f"{prefix}-{mid}-{kind}", label))
     return out
 
 
@@ -3447,7 +3468,7 @@ def graph_defs(name, period="day"):
         return pve_graph_defs(name, period)
     if name == "servers-uptime":
         return all_uptime_defs()
-    if name.startswith(("server-", "m-", "h-")):
+    if name.startswith(("server-", "m-", "h-", "hm-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
     if name == "bandwidth":
@@ -3732,9 +3753,8 @@ def _graph_prefix(name):
         return "Proxmox "
     if name.startswith("server-"):
         return (_load(_server_file("server-status.json"), {}).get("host") or "Server") + " "
-    if name.startswith("m-"):
-        mid = name[2:].rsplit("-", 1)[0]
-        m = _load(_machine_file("machines.json"), {}).get("machines", {}).get(mid, {})
+    if name.startswith(("m-", "hm-")):
+        _, mid, m = _polled_graph(name)
         return (m.get("title") or mid) + " "
     if name.startswith("h-"):
         return ((home_machine() or {}).get("title") or "Home") + " "
@@ -4036,10 +4056,8 @@ def overview_html(sections):
                     f"{hot:.0f}°C" if hot is not None else ""]
             rows.append(('<i class="dot ok"></i>' + e(sv.get("host") or "This server"),
                          " · ".join(b for b in bits if b)))
-        saved = _load(_machine_file("machines.json"), {})
         hm = home_machine()
-        for mid in (["home"] if hm else []) + (saved.get("order") or []):
-            m = hm if mid == "home" else (saved.get("machines") or {}).get(mid) or {}
+        for mid, m in ([("home", hm)] if hm else []) + [(mid, m) for _, _, mid, m in polled_machines()]:
             if not m.get("online"):
                 rows.append(('<i class="dot bad"></i>' + e(m.get("title") or mid),
                              '<span class="bad">Offline</span>'))
@@ -4099,12 +4117,11 @@ def write_pages(status):
         host = html.escape(_load(_server_file("server-status.json"), {}).get("host") or "Server")
         others = machine_graphs()
         if others:   # this machine first, then the Dashboard's machines
-            saved = _load(_machine_file("machines.json"), {})
             hm = home_machine()
             jumps = [f'<a href="#this">{host}</a>'] + (
                 [f'<a href="#m-home">{html.escape(hm["title"])}</a>'] if hm else []) + [
-                f'<a href="#m-{mid}">{html.escape((saved.get("machines") or {}).get(mid, {}).get("title") or mid)}</a>'
-                for mid in saved.get("order") or []]
+                f'<a href="#m-{prefix}-{mid}">{html.escape(m.get("title") or mid)}</a>'
+                for prefix, _, mid, m in polled_machines()]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
                                  f'<h2 class="machine" id="this">{host}</h2>')]
             combined = [g for g in graphs if g[0] == "servers-uptime"]
@@ -4666,10 +4683,11 @@ def main():
         if a.import_:
             man, host = import_all(*a.import_, display=a.display)
             if a.display:
-                print(f"imported from {man.get('host')} as a display machine: the electricity prices"
+                print(f"imported from {man.get('host')} as a display machine: the electricity prices, "
+                      "the servers it polled over the internet (this machine polls them now)"
                       + (f", and this machine's own history (it was the machine {man['self_id']!r} there)"
                          if man.get("self_id") else "")
-                      + ". The UniFi, IKEA, Proxmox and servers' data arrives from the collector.")
+                      + ". The UniFi, IKEA and Proxmox data and the servers at home arrive from the collector.")
                 return 0
             print(f"imported {len(man.get('rrds') or [])} RRD files and {len(man.get('files') or [])} "
                   f"state files from {man.get('host')} ({man.get('system')}); its own graphs are now "
@@ -4854,15 +4872,17 @@ def _machine_name(rel, host):
     return rel
 
 
-# What a display machine takes from an export: its own parts, the
-# electricity prices, and its own history if the old server polled it as a
-# machine (found by its host name; it becomes this machine's server-*
-# graphs). The UniFi, IKEA, Proxmox and servers' data arrives from the
-# collector, which also polls the servers; the credentials stay at home.
-DISPLAY_OWN = ("electricity-", "elpris/")
+# What a display machine takes from an export: the electricity prices, the
+# servers the old server polled over the internet (their history, MACHINE
+# lines and the SSH key they accept: the display machine polls them now),
+# and its own history if it was one of them (found by its host name; it
+# becomes this machine's server-* graphs). The UniFi, IKEA and Proxmox data
+# and the servers on the home LAN arrive from the collector, and those
+# credentials stay at home.
+DISPLAY_OWN = ("electricity-", "elpris/", "m-", "machines.json")
 DISPLAY_DROP = ("CONSOLE", "FINGERPRINT", "API_KEY_FILE", "DIRIGERA_HUB", "DIRIGERA_TOKEN_FILE",
                 "DIRIGERA_FINGERPRINT", "PROXMOX_HOST", "PROXMOX_TOKEN_FILE", "PROXMOX_FINGERPRINT",
-                "PING_TARGET", "ROLE", "DATA_DIR", "PUSH_TO", "MACHINE")
+                "PING_TARGET", "ROLE", "DATA_DIR", "PUSH_TO")
 HOME_RRDS = ("RRD_FILE", "POE_RRD_FILE", "FLOWS_RRD_FILE", "INTERNET_RRD_FILE", "APPS_RRD_FILE")
 
 
@@ -4922,7 +4942,13 @@ def import_all(path, new_data, display=False):
             return None
 
         def wanted(rel):
-            return not display or rel.startswith(DISPLAY_OWN) or own_name(rel) is not None
+            if not display:
+                return True
+            if own_name(rel) is not None:
+                return True
+            if self_id and (rel.startswith(f"m-{self_id}-") or rel.startswith(f"m-{self_id}.")):
+                return False   # its other files as a polled machine: not needed any more
+            return rel.startswith(DISPLAY_OWN)
 
         # RRDs, restored from their dumps (the new rrdtool's own format)
         for rel in man.get("rrds") or []:
@@ -4952,6 +4978,11 @@ def import_all(path, new_data, display=False):
             if not wanted(rel):
                 continue
             raw = member("data/" + safe(rel))
+            if display and rel == "machines.json" and self_id:   # without itself
+                mj = json.loads(raw)
+                (mj.get("machines") or {}).pop(self_id, None)
+                mj["order"] = [x for x in mj.get("order") or [] if x != self_id]
+                raw = json.dumps(mj).encode()
             if display:
                 target = os.path.join(new_data, own_name(rel) or rel)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -4980,6 +5011,9 @@ def import_all(path, new_data, display=False):
             key = line.split("=", 1)[0].strip()
             if display and (key in DISPLAY_DROP or key in HOME_RRDS or key == "USAGE_RRD_FILE"):
                 continue   # set below, or not needed here
+            if display and key == "MACHINE" and self_id and \
+                    line.split("=", 1)[1].split()[:1] == [self_id]:
+                continue   # itself: it shows its own statistics
             if key in HOST_ONLY_SETTINGS:
                 lines.append("# " + line + "    (from the old server; not used here)")
                 continue
@@ -5013,7 +5047,7 @@ def import_all(path, new_data, display=False):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             _write_private(p, member(f"secret/{key}").decode(), 0o640, 0, None)
         sshdir = os.path.join(new_data, ".ssh")
-        if man.get("ssh") and not display:   # a display machine polls no servers
+        if man.get("ssh"):
             os.makedirs(sshdir, mode=0o700, exist_ok=True)
             os.chmod(sshdir, 0o700)
             for f in man["ssh"]:
@@ -5095,13 +5129,15 @@ def display_check():
             print(f"  {what}: {'received' if on else 'none'}")
     if SITE_NAME:
         print(f"  pages: https://{SITE_NAME}/")
-    saved = _load(_machine_file("machines.json"), {})
-    for mid in (saved.get("order") or []) if isinstance(saved, dict) else []:
-        m = (saved.get("machines") or {}).get(mid) or {}
-        print(f"  {m.get('title') or mid} ({mid}, polled by the collector): "
-              + ("ok" if m.get("online") else "NOT reachable at its last poll"))
+    for prefix, _, mid, m in polled_machines():
+        if prefix == "hm":
+            print(f"  {m.get('title') or mid} ({mid}, polled by the collector): "
+                  + ("ok" if m.get("online") else "NOT reachable at its last poll"))
     if MACHINES:
-        print("  note: MACHINE lines are ignored here; the collector polls the servers")
+        for mid, m in collect_ssh_machines(commit=False)[0].items():
+            print(f"  {m['title']} ({mid}, polled from here): "
+                  + (f"ok, {m['host']}, up {fmt_uptime(m['uptime'])}" if m["online"]
+                     else f"NOT reachable: {m['error']}"))
     if ELECTRICITY_ZONE:
         try:
             pts = fetch_price_day(_el_day(time.time()))
@@ -5170,9 +5206,7 @@ def run(graphs_only, health):
     if not graphs_only:
         if SERVER_PAGE:
             step(health, "server", lambda: update_server_rrds(collect_server()))
-            if MACHINES and ROLE == "display":
-                log.warning("MACHINE lines are ignored on a display machine: the collector polls the servers")
-            elif MACHINES:
+            if MACHINES:
                 step(health, "machines", update_ssh_machines)
             elif _dashboard_dir():
                 step(health, "Dashboard machines", lambda: update_machine_rrds(collect_machines()))

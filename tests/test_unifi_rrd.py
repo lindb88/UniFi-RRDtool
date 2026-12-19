@@ -1999,12 +1999,22 @@ for root, dirs, files in os.walk(src):
         self.m.update_dynamic_rrd(self.m._pve_rrd("guests"), {"running": 1, "stopped": 0})
         self.collector()
         d = self.display()
+        # and one the display machine polls itself (a VPS)
+        d.update_machine_rrds({"reaper": {"title": "reaper", "host": "reaper", "online": True, "uptime": 80,
+                                          "cpu": 2.0, "mem": [1e9, 2e9], "disks": {}, "net": {}}})
+        time.sleep(1.05)
         with contextlib.redirect_stderr(io.StringIO()):
             d.run(False, d.Health())
         server = read(os.path.join(d.WEB_DIR, "server.html"))
         self.assertIn("OpenBSD VM", server)                                    # polled by the collector
         self.assertIn("pve (Proxmox)", server)
-        self.assertIn("m-obsd-cpu-day.png", server)
+        self.assertIn("hm-obsd-cpu-day.png", server)
+        self.assertIn("m-reaper-cpu-day.png", server)                         # polled from here
+        self.assertLess(server.index("OpenBSD VM"), server.index('id="m-m-reaper"'))
+        self.assertIn('href="#m-hm-obsd"', server)
+        for name in ("hm-obsd-cpu", "m-reaper-uptime", "hm-obsd-uptime"):
+            self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
+        self.assertEqual(check_graph(d.graph_defs("servers-uptime", "day")[1]), [])
         self.assertIn("pve-node-cpu-day.png", server)
         self.assertIn("OpenBSD VM", read(os.path.join(d.WEB_DIR, "index.html")))
 
@@ -2043,6 +2053,8 @@ class DisplayImportTests(MoveTests):
             "vps2": {"title": "VPS 2", "host": "reaper", "online": True, "uptime": 60, "cpu": 1.0,
                      "mem": [1e9, 2e9], "disks": {}, "net": {}}})
         self.m._save(os.path.join(self.data, "electricity-se1-days.json"), {"zone": "SE1", "days": {}})
+        with open(self.m.CONFIG_FILE, "a") as fh:
+            fh.write("MACHINE = vps2 ssh://_dashboard@reaper.example:4123 VPS 2\n")
         self.m.export_all(self.archive)
         new = load_module()
         new.CONFIG_FILE = os.path.join(self.tmp, "etc-vps", "unifi-rrd.conf")
@@ -2055,15 +2067,20 @@ class DisplayImportTests(MoveTests):
         for f in ("server-cpu.rrd", "server-net.rrd", "server-uptime.rrd", "server-names.json"):
             self.assertIn(f, got)                                              # its own history
         self.assertEqual(set(self.ds_types(os.path.join(vps, "server-net.rrd")).values()), {"DERIVE"})
-        for never in ("router.rrd", "machines.json", ".ssh", "m-vps2-cpu.rrd", "m-vps1-cpu.rrd"):
-            self.assertNotIn(never, got)                                       # from the collector, or not needed
+        self.assertIn("m-vps2-cpu.rrd", got)                                   # it polls VPS2 now
+        self.assertIn(".ssh", got)                                             # with the key VPS2 accepts
+        for never in ("router.rrd", "m-vps1-cpu.rrd", "m-vps1-names.json"):
+            self.assertNotIn(never, got)
+        mj = json.loads(read(os.path.join(vps, "machines.json")))
+        self.assertEqual(mj["order"], ["vps2"])                                # without itself
         self.assertEqual(json.loads(read(os.path.join(vps, "server.state")))["record"]["seconds"], 50)
         conf = read(new.CONFIG_FILE)
-        for gone in ("CONSOLE =", "API_KEY_FILE =", "MACHINE ="):
+        for gone in ("CONSOLE =", "API_KEY_FILE =", "MACHINE = vps1"):
             self.assertNotIn(gone, conf)
         self.assertIn("ROLE = display", conf)
         self.assertIn(f"DATA_DIR = {vps}", conf)
         self.assertIn(f"RRD_FILE = {vps}/home/router.rrd", conf)
+        self.assertIn("MACHINE = vps2", conf)
         new.load_config()
         self.assertEqual(new._own_dir(), vps)
 

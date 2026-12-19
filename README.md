@@ -129,50 +129,55 @@ The UniFi console, the IKEA hub, Proxmox and the virtual servers at home
 are only reachable at home, but the pages can live on a VPS, at their own
 address. Then two machines share the work:
 
-- **The collector** (at home, e.g. ghost, `ROLE = collector`) reads UniFi,
-  IKEA and Proxmox, its own CPU, memory, disks and temperatures, and polls
-  the other servers with dashagent (`MACHINE` lines): the ones at home over
-  the LAN, and VPSes over the internet. After each run it sends its data
-  folder to the VPS with rsync over SSH. It draws no graphs and has no
-  pages.
+- **The collector** (at home, `ROLE = collector`) reads UniFi, IKEA and
+  Proxmox, its own CPU, memory, disks and temperatures, and polls the
+  servers on the home LAN with dashagent (`MACHINE` lines). After each run
+  it sends its data folder to the VPS with rsync over SSH. It draws no
+  graphs and has no pages, and it only ever connects out.
 - **The display machine** (the VPS, `ROLE = display`) receives that data,
-  fetches the electricity prices, and draws every graph and page. Its
-  Servers page shows itself, the collector, every server the collector
-  polls, and the Proxmox host.
+  polls the servers on the internet itself (`MACHINE` lines), fetches the
+  electricity prices, and draws every graph and page. Its Servers page
+  shows itself, the collector, the Proxmox host, the servers at home, and
+  the servers it polls.
 
-Nothing at home is reachable from the internet: the collector only connects
-out. On the VPS, the collector logs in as `unifi-rrd-in`, whose key can only
-run `rrsync` write-only into `/var/lib/unifi-rrd/home` (no shell, no reading,
-no deleting). The VPS holds no UniFi API key, IKEA token, Proxmox token or
-SSH key for other servers. If it doesn't hear from home, `--health` and the
-page footer say since when.
+Nothing at home is reachable from the internet. On the VPS, the collector
+logs in as `unifi-rrd-in`, whose key can only run `rrsync` write-only into
+`/var/lib/unifi-rrd/home` (no shell, no reading, no deleting). The VPS
+holds no UniFi API key, IKEA token or Proxmox token. If it doesn't hear
+from home, `--health` and the page footer say since when.
 
 Both need Debian 12 or newer (rsync 3.2.4+, for `rrsync`), and the same
 kind of CPU (amd64 on both, say): the collector sends the RRD files as they
 are.
 
-**Setting it up**, for: VPS1 (Debian) showing `status.lindb.net`, ghost
-(Debian VM on the Proxmox server at home) as the collector, polling VPS2
-(OpenBSD, on the internet) and virtual server 2 (OpenBSD VM at home). As
-root:
+**Setting it up.** The example:
 
-1. **DNS:** an A record `status` in the lindb.net zone, pointing at VPS1.
-   Behind Cloudflare's proxy: *DNS only* (grey cloud) while certbot gets the
-   certificate in step 3.
+| Machine | Where | Role |
+| --- | --- | --- |
+| wraith | VPS1, Debian | the display machine: `status.lindb.net`, polls reaper, electricity |
+| reaper | VPS2, OpenBSD | a server, polled by wraith |
+| ghost | VM on virt, Debian | the collector: UniFi, IKEA, virt (Proxmox), haunt |
+| virt | home, Proxmox | read by ghost through the Proxmox API |
+| haunt | VM on virt, OpenBSD | a server, polled by ghost over the LAN |
 
-2. **On ghost:** update (this also takes over VPS1, VPS2 and the prices from
-   the Dashboard project), and export what VPS1 takes over (the electricity
-   history, and VPS1's own history as a polled server):
+As root:
+
+1. **DNS:** an A record `status` in the lindb.net zone, pointing at wraith.
+   Behind Cloudflare's proxy: *DNS only* (grey cloud) while certbot gets
+   the certificate in step 3.
+
+2. **On ghost:** update (this also takes over wraith, reaper and the prices
+   from the Dashboard project), and export what wraith takes over:
 
    ```
    cd /home/thunder/UniFi-RRDtool
    git fetch && git checkout hardening && git pull
    sh install.sh
    unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
-   scp /root/unifi-rrd-export.tar.gz root@VPS1:
+   scp /root/unifi-rrd-export.tar.gz root@wraith:
    ```
 
-3. **On VPS1:**
+3. **On wraith:**
 
    ```
    git clone -b hardening https://github.com/lindb88/UniFi-RRDtool.git
@@ -181,9 +186,11 @@ root:
    ```
 
    It asks for the web address (`status.lindb.net`) and offers an HTTPS
-   certificate (certbot, renewed by itself). `--import --display` takes the
-   electricity history, and VPS1's own graphs (found by its host name) as
-   its "this server" graphs; nothing else, and no keys.
+   certificate (certbot, renews by itself). `--import --display` takes the
+   electricity history, reaper (its history, its `MACHINE` line and the SSH
+   key it accepts: wraith polls it from now on), and wraith's own history
+   as a polled server, which becomes its "this server" graphs (found by its
+   host name). It takes no UniFi, IKEA or Proxmox keys.
 
 4. **On ghost:** make it the collector:
 
@@ -191,44 +198,50 @@ root:
    sh install.sh --collector
    ```
 
-   It asks about Proxmox (once: the address, and a read-only API token;
-   see *Proxmox VE*), for VPS1's receiving login
+   It asks about Proxmox (once: virt's address and a read-only API token;
+   see *Proxmox VE*), for wraith's receiving login
    (`unifi-rrd-in@status.lindb.net`, with `:port` if SSH isn't on 22), and
-   which of its servers is VPS1 itself (`vps1`: VPS1 shows its own
-   statistics, so ghost stops polling it). It hands the prices to VPS1 and
-   prints a line like
+   which of its servers stay with ghost: answer `none` (wraith and reaper
+   are wraith's now; haunt comes in step 6). It hands the prices to wraith
+   and prints a line like
    `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@ghost'`.
 
-5. **On VPS1:** run that line, in the UniFi-RRDtool folder. Then press
+5. **On wraith:** run that line, in the UniFi-RRDtool folder. Then press
    Enter on ghost: the installer tests a send, and from then on every run
    sends.
 
-6. **On ghost:** add virtual server 2 (Go builds the agent; `-b doas` on
-   OpenBSD):
+6. **On ghost:** add haunt (Go builds the agent; `-b doas` on OpenBSD):
 
    ```
    apt install golang-go
    agent/build.sh
-   agent/deploy-agent.sh -b doas -s vs2 -t "Virtual server 2" thunder@VS2-LAN-ADDRESS
+   agent/deploy-agent.sh -b doas -s haunt -t haunt thunder@HAUNT-LAN-ADDRESS
    ```
 
-7. **On ghost:** send old links on to the new address, in the Apache site
-   that serves lindb.net, and delete the export file on both machines:
+7. **Finish:** on ghost, send old links on to the new address, in the
+   Apache site that serves lindb.net, and delete the export file on both
+   machines:
 
    ```
    Redirect permanent /router/ https://status.lindb.net/
    ```
 
-VPS1 no longer needs the agent: `userdel _dashboard` and
-`rm /usr/local/bin/dashagent /etc/dashagent.conf` there close that login.
+   wraith no longer needs the agent it ran for the Dashboard:
+   `userdel _dashboard` and `rm /usr/local/bin/dashagent /etc/dashagent.conf`
+   there close that login. Then remove the Dashboard on ghost (see *Moving
+   from the Dashboard project*).
 
-The pages fill in on VPS1 within 5 minutes of the first send. Check with
-`runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on the
-collector it also tries a send (`--dry-run`); on VPS1 it shows when the
-last data from home came and which servers the collector polls.
+A server's title is the end of its `MACHINE` line (`MACHINE = vps2
+ssh://... reaper` shows "reaper"); keep the id (`vps2`), or its history
+starts over.
 
-To change VPS1's address or the collector's target later, run the same
-command with `--reconfigure` added.
+The pages fill in on wraith within 5 minutes of the first send. Check with
+`runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on ghost
+it also tries a send (`--dry-run`); on wraith it shows when the last data
+from home came, and polls reaper.
+
+To change wraith's address or ghost's target later, run the same command
+with `--reconfigure` added.
 
 ## Moving to another server (e.g. from Debian to OpenBSD)
 
