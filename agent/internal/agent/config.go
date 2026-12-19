@@ -20,6 +20,7 @@ type Config struct {
 	Services   []ServiceSpec
 	Disks      []string // empty: all real filesystems
 	Interfaces []string // empty: all except loopback and virtual bridges
+	WebLogs    []WebLog // empty: OpenBSD httpd's /var/www/logs/access.log if it exists
 }
 
 // LoadConfig reads the config file. A missing file is not an error: the
@@ -68,6 +69,15 @@ func LoadConfig(path string) (Config, error) {
 				return cfg, fmt.Errorf("%s:%d: expected \"interface <name>\"", path, n)
 			}
 			cfg.Interfaces = append(cfg.Interfaces, fields[1])
+		case "weblog":
+			if len(fields) < 2 || len(fields) > 3 || !strings.HasPrefix(fields[1], "/") {
+				return cfg, fmt.Errorf("%s:%d: expected \"weblog <absolute path> [domain]\"", path, n)
+			}
+			l := WebLog{Path: fields[1]}
+			if len(fields) == 3 {
+				l.Domain = strings.ToLower(fields[2])
+			}
+			cfg.WebLogs = append(cfg.WebLogs, l)
 		default:
 			return cfg, fmt.Errorf("%s:%d: unknown keyword %q", path, n, fields[0])
 		}

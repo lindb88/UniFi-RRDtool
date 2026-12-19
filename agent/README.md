@@ -100,6 +100,13 @@ permit nopass _dashboard as root cmd /usr/sbin/syspatch args -c
 
 `/etc/dashagent.conf`, optional. See `configs/dashagent.conf.example`.
 
+Web requests: `web` in the report is `[{"domain": ..., "requests": ...}]`,
+the number of lines per site in the access logs (the site's name begins
+each line in OpenBSD httpd's default log). Without `weblog` lines the agent
+reads `/var/www/logs/access.log` if it exists. `weblog <path> [domain]`
+names other logs; on OpenBSD they must be under `/var/www/logs`. Only
+the counts leave the machine.
+
 ## OpenBSD: services and doas
 
 `rcctl check` normally works without root. If the dashboard shows a service

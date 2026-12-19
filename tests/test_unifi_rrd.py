@@ -2164,6 +2164,133 @@ class DisplayImportTests(MoveTests):
     # the inherited tests run too: a display import must not break a normal one
 
 
+# --------------------------------------------------------- web access --
+
+class WebTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.sites = os.path.join(self.tmp, "sites-enabled")
+        self.logs = os.path.join(self.tmp, "log")
+        os.makedirs(self.sites)
+        os.makedirs(self.logs)
+        self.m.APACHE_SITES, self.m.APACHE_LOG_DIR = self.sites, self.logs
+        self.m.WEB_LOGS = ""
+        with open(os.path.join(self.sites, "unifi-rrd.conf"), "w") as fh:
+            fh.write("<VirtualHost *:80>\n  ServerName status.lindb.net\n"
+                     "  CustomLog ${APACHE_LOG_DIR}/unifi-rrd-access.log combined\n</VirtualHost>\n"
+                     "<VirtualHost *:443>\n  ServerName status.lindb.net\n"
+                     "  CustomLog ${APACHE_LOG_DIR}/unifi-rrd-access.log combined\n</VirtualHost>\n")
+        with open(os.path.join(self.sites, "lindb.conf"), "w") as fh:
+            fh.write("<VirtualHost *:443>\n ServerName lindb.net\n CustomLog \"|/usr/bin/rotatelogs x\" combined\n"
+                     "</VirtualHost>\n")
+        self.status = os.path.join(self.logs, "unifi-rrd-access.log")
+        self.other = os.path.join(self.logs, "other_vhosts_access.log")
+        for f in (self.status, self.other):
+            open(f, "w").close()
+
+    def log(self, path, *lines):
+        with open(path, "a") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+
+    def test_finds_apache_logs(self):
+        self.assertEqual(self.m.web_logs(), [(self.other, None), (self.status, "status.lindb.net")])
+        self.m.WEB_LOGS = "off"
+        self.assertEqual(self.m.web_logs(), [])
+        self.m.WEB_LOGS = "/x/a.log=Blog.Example.net /x/b.log"
+        self.assertEqual(self.m.web_logs(), [("/x/a.log", "blog.example.net"), ("/x/b.log", None)])
+
+    def test_domain_from_the_line(self):
+        wd = self.m.web_domain
+        self.assertEqual(wd("lindb.net 1.2.3.4 - - [x]"), "lindb.net")
+        self.assertEqual(wd("Lindb.net:443 1.2.3.4 - - [x]"), "lindb.net")
+        self.assertEqual(wd("<script> x"), "other")
+
+    def test_counts_each_line_once_and_survives_rotation(self):
+        self.log(self.status, "1.2.3.4 - - [x] \"GET / HTTP/1.1\" 200 1")   # before: not counted
+        self.m.update_web()
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"], {})
+        self.log(self.status, "a", "b")
+        self.log(self.other, "lindb.net:443 1.2.3.4 - - x", "www.lindb.net:80 1.2.3.4 - - x")
+        time.sleep(1.05)
+        self.m.update_web()
+        totals = json.loads(read(self.m._server_file("web.state")))["totals"]
+        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 1, "www.lindb.net": 1})
+        self.log(self.other, "lindb.net:443 half a line")                  # complete
+        with open(self.other, "a") as fh:
+            fh.write("lindb.net:443 not finished")                     # no newline yet
+        os.rename(self.status, self.status + ".1")                       # rotated
+        self.log(self.status, "c")
+        time.sleep(1.05)
+        self.m.update_web()
+        totals = json.loads(read(self.m._server_file("web.state")))["totals"]
+        self.assertEqual(totals, {"status.lindb.net": 3, "lindb.net": 2, "www.lindb.net": 1})
+        with open(self.other, "a") as fh:
+            fh.write("\n")
+        time.sleep(1.05)
+        self.m.update_web()
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"]["lindb.net"], 3)
+        rows = self.rows(self.m._server_file("web.rrd"))
+        self.assertEqual(len(rows), 3)   # the first run had nothing to write
+
+    def test_failed_write_counts_again_next_time(self):
+        self.m.update_web()
+        self.log(self.status, "a")
+        os.environ["FAKE_RRD_FAIL"] = "web.rrd"
+        with self.assertRaises(self.m.Fail):
+            self.m.update_web()
+        del os.environ["FAKE_RRD_FAIL"]
+        time.sleep(1.05)
+        self.m.update_web()
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"], {"status.lindb.net": 1})
+
+    def test_unreadable_log_is_reported(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        self.m.update_web()
+        os.chmod(self.status, 0)
+        with self.assertRaisesRegex(self.m.Fail, "cannot read"):
+            self.m.update_web()
+
+    def test_graph_with_every_site(self):
+        self.m.update_web()
+        self.log(self.status, "a")
+        self.log(self.other, "lindb.net:443 x")
+        time.sleep(1.05)
+        self.m.update_web()
+        self.m.SERVER_PAGE = 1
+        self.m._save(self.m._server_file("server-status.json"), {"host": "wraith"})
+        self.m.update_machine_rrds({"vps2": {"title": "reaper", "online": True, "uptime": 1, "cpu": None,
+                                             "mem": [None, None], "disks": {}, "net": {},
+                                             "web": {"lindb.net": 40, "reaper.lindb.net": 7}}})
+        opts, defs = self.m.web_defs("day")
+        self.assertEqual(check_graph(defs), [])
+        labels = [x.split(":")[2].strip() for x in defs if x.startswith("AREA:")]
+        self.assertEqual(labels, ["lindb.net (reaper)", "lindb.net (wraith)", "reaper.lindb.net",
+                                  "status.lindb.net"])
+        self.assertIn(("servers-web", "Web requests, all sites"), self.m.active_graphs())
+
+    def test_display_shows_the_collectors_sites(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        self.m.ROLE, self.m.RRD_FILE = "display", os.path.join(home, "unifi.rrd")
+        self.m.DATA_DIR, self.m.WEB_LOGS = self.tmp, "off"
+        self.m._save(os.path.join(home, "server-status.json"), {"host": "ghost"})
+        self.m.update_dynamic_rrd(os.path.join(home, "server-uptime.rrd"), {"uptime": 100})
+        self.m.update_dynamic_rrd(os.path.join(home, "web.rrd"), {self.m._sds("w", "lindb.net"): 5}, "0:U", "DERIVE")
+        self.m._save(os.path.join(home, "web-names.json"), {self.m._sds("w", "lindb.net"): "lindb.net"})
+        opts, defs = self.m.web_defs("day")
+        self.assertEqual(check_graph(defs), [])
+        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["lindb.net"])
+        self.assertIn("web.state", self.m.PUSH_EXCLUDE)
+
+    def test_agent_counts(self):
+        rep = dict(AGENT_REPORT, web=[{"domain": "Haunt.lan", "requests": 12}, {"domain": "x y", "requests": 1},
+                                      {"domain": "a.net", "requests": -3}])
+        m, _ = self.m.machine_from_report("haunt", rep, None)
+        self.assertEqual(m["web"], {"haunt.lan": 12, "x": 1})
+
+
 # ------------------------------------------------ graph definitions --
 
 RPN_OPS = set("""+ - * / % ADDNAN LT LE GT GE EQ NE IF UN ISINF MIN MAX MINNAN MAXNAN LIMIT DUP POP EXC

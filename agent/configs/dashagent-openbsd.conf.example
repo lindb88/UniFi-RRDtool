@@ -17,3 +17,10 @@ service cron
 
 # Network: by default every interface except lo, enc, pflog and pfsync.
 #interface vio0
+
+# Requests per domain, from httpd's access log. Without weblog lines the agent
+# counts /var/www/logs/access.log (httpd writes the site's name first on each
+# line). Logs must be in /var/www/logs, the only place the agent may read.
+# With a domain, every line in that file counts for it.
+#weblog /var/www/logs/access.log
+#weblog /var/www/logs/blog.log blog.example.net

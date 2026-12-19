@@ -459,6 +459,34 @@ With more than one machine, the Servers page starts with **Uptime, all
 servers**: one line per machine with its uptime now, its longest in the
 period shown and its longest ever recorded.
 
+## Web requests per site
+
+The Servers page has one graph, *Web requests, all sites*, with requests
+per minute for every website on every server, stacked. A site that runs on
+more than one server is shown once per server, as "site (server)".
+
+- **This machine (Apache):** the sites are found in
+  `/etc/apache2/sites-enabled` (each site's `CustomLog`, and
+  `other_vhosts_access.log`, whose lines begin with the site's name).
+  `install.sh` lets `unifi-rrd` read `/var/log/apache2` with an ACL (the
+  `acl` package), and nothing else in the `adm` group's logs.
+- **This machine (OpenBSD httpd):** `/var/www/logs/access.log`, whose lines
+  begin with the site's name.
+- **Other servers:** dashagent 0.10 counts the lines in httpd's
+  `/var/www/logs/access.log` and sends the counts with its report. Other
+  logs: `weblog /var/www/logs/other.log [domain]` in its config (only under
+  `/var/www/logs` on OpenBSD; the agent's sandbox allows nothing else).
+- **The collector at home** counts its own Apache and sends the counts with
+  the rest of the data.
+
+Each log is read from where the last run stopped, so each line is read only
+once, and counting starts at the first run (old lines are not counted). A
+rotated log is noticed and read from the start. `WEB_LOGS = off` in
+`unifi-rrd.conf` turns it off; `WEB_LOGS = /path/a.log=example.com
+/path/b.log` names the logs instead (with `=domain`, every line in that file
+counts for that site; without it, each line begins with the site's name).
+Only the counts are kept: no addresses, paths or other parts of the lines.
+
 ## Electricity prices (optional)
 
 An **Electricity** page with the Swedish spot price for your price area

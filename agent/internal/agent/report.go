@@ -32,6 +32,7 @@ type Report struct {
 	Disks         []Disk     `json:"disks"`
 	Network       []NetIface `json:"network"`
 	Services      []Service  `json:"services"`
+	Web           []WebCount `json:"web"`
 	Errors        []string   `json:"errors"`
 }
 
@@ -122,6 +123,7 @@ func Collect(cfg Config) *Report {
 		Disks:        []Disk{},
 		Network:      []NetIface{},
 		Services:     []Service{},
+		Web:          []WebCount{},
 		Errors:       []string{},
 	}
 	if h, err := os.Hostname(); err == nil {
@@ -139,6 +141,7 @@ func Collect(cfg Config) *Report {
 		}
 		r.Services = append(r.Services, Service{Name: s.Name, State: state})
 	}
+	collectWeb(r, cfg)
 	return r
 }
 

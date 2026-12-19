@@ -116,7 +116,7 @@ case $ROLE in all|collector|display) ;; *) die "ROLE in $CONF must be all, colle
 [ "$ROLE" = all ] || echo "This machine: $ROLE (see 'A collector at home and the pages on a VPS' in the README)"
 
 say "1/6  Packages (rrdtool, apache2, python3, ping)"
-apt-get install -y rrdtool apache2 python3 fonts-dejavu-core iputils-ping rsync >/dev/null ||
+apt-get install -y rrdtool apache2 python3 fonts-dejavu-core iputils-ping rsync acl >/dev/null ||
     die "apt-get could not install the packages; check the messages above"
 for cmd in rrdtool python3 ping a2enconf; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is missing after installing the packages"
@@ -130,6 +130,14 @@ id "$USER_NAME" >/dev/null 2>&1 ||
     useradd --system --home-dir "$DATA" --shell /usr/sbin/nologin "$USER_NAME"
 install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$DATA" "$WEB"
 install -d -m 750 -o root -g "$USER_NAME" "$ETC"
+# Requests per site: let the service user read Apache's logs, and only those
+# (an ACL, inherited by the files logrotate creates), not every log in adm.
+if [ -d /var/log/apache2 ] && command -v setfacl >/dev/null 2>&1; then
+    setfacl -m "u:$USER_NAME:rx" /var/log/apache2 &&
+        setfacl -d -m "u:$USER_NAME:r" /var/log/apache2 &&
+        find /var/log/apache2 -maxdepth 1 -type f -name '*.log' -exec setfacl -m "u:$USER_NAME:r" {} + &&
+        echo "$USER_NAME may read Apache's logs (to count requests per site)"
+fi
 if [ "$ROLE" = display ]; then
     id "$RECV" >/dev/null 2>&1 ||
         useradd --system --home-dir "$RECV_HOME" --create-home --shell /bin/sh "$RECV"

@@ -116,6 +116,11 @@ SITE_NAME = ""
 # unifi-rrd-in@status.lindb.net or unifi-rrd-in@status.lindb.net:2222.
 ROLE = "all"
 DATA_DIR = ""
+
+# Web server access logs to count requests per domain in: empty = found by
+# itself (Apache's enabled sites, or OpenBSD httpd's access log); "off"; or
+# "path[=domain] ..." (with =domain, every line in that file counts for it).
+WEB_LOGS = ""
 PUSH_TO = ""
 ROLES = ("all", "collector", "display")
 
@@ -152,7 +157,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.12"
+VERSION = "2.13"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1716,8 +1721,15 @@ def machine_from_report(title, rep, prev):
                 for s in rep.get("services") or [] if isinstance(s, dict) and s.get("name")]
     osi = rep.get("os") if isinstance(rep.get("os"), dict) else {}
     load = rep.get("load") if isinstance(rep.get("load"), list) else []
+    web = {}
+    for w in rep.get("web") or []:
+        if isinstance(w, dict) and w.get("domain"):
+            n = cnt(w.get("requests"))
+            d = web_domain(str(w["domain"])) or "other"
+            if n is not None:
+                web[d] = web.get(d, 0) + n
     machine = {
-        "title": title, "host": str(rep.get("hostname") or "")[:100] or None,
+        "title": title, "host": str(rep.get("hostname") or "")[:100] or None, "web": web,
         "os": " ".join(str(x) for x in (osi.get("name"), osi.get("version")) if x)[:60] or None,
         "error": None, "online": True, "uptime": cnt(rep.get("uptime_seconds")), "cpu": cpu,
         "load": num(load[0], 0) if load else None,
@@ -1832,6 +1844,12 @@ def update_machine_rrds(machines):
                 net[_sds("r", ifc)], net[_sds("t", ifc)] = rx, tx
                 names[_sds("r", ifc)] = names[_sds("t", ifc)] = ifc
             update_dynamic_rrd(f("net"), net)
+            web = {}
+            for domain, n in (m.get("web") or {}).items():   # requests since the log was rotated
+                web[_sds("w", domain)] = n
+                names[_sds("w", domain)] = domain
+            if web:
+                update_dynamic_rrd(f("web"), web, "0:U", "DERIVE")
             _merge_names(_server_file(f"m-{mid}-names.json"), names)
         m["record"] = rec
         m["time"] = int(now)
@@ -1996,6 +2014,166 @@ def all_net_defs():
                   f"GPRINT:{v}p:%7.2lf %sb/s", f"GPRINT:{v}t:%8.2lf GB\\n"]
     d.append(f"HRULE:0{DARK}")
     return ["--vertical-label", "bits per second", "--base", "1000"], d
+
+
+# ------------------------------------------------------------ web access --
+# Requests per domain, for one graph with every website on every server.
+# This machine reads its own web server's access logs: Apache's, found from
+# its enabled sites (each site's CustomLog, and other_vhosts_access.log whose
+# lines start with the site's name), or OpenBSD httpd's, whose lines start
+# with the site's name. Other servers' counts come from dashagent. Logs are
+# read from where the last run stopped (by inode and offset, in web.state),
+# so each line is read once; the counts are kept as totals that only grow,
+# and the RRD (DERIVE) turns them into requests per second.
+
+APACHE_SITES = "/etc/apache2/sites-enabled"
+APACHE_LOG_DIR = "/var/log/apache2"
+HTTPD_LOG = "/var/www/logs/access.log"
+WEB_READ_MAX = 64 << 20        # bytes per log per run; the rest next run
+
+
+def web_domain(line):
+    """The site's name at the start of a log line ("example.com ..." or
+    "example.com:443 ..."); "other" if it isn't a plain host name."""
+    word = line.split(" ", 1)[0]
+    if not word:
+        return None
+    host, sep, port = word.partition(":")
+    if sep and port.isdigit():
+        word = host
+    word = word.lower()
+    if len(word) > 253 or not re.fullmatch(r"[a-z0-9._-]+", word):
+        return "other"
+    return word
+
+
+def web_logs():
+    """[(log path, domain or None)]; None: the domain starts each line."""
+    if WEB_LOGS.strip().lower() == "off":
+        return []
+    if WEB_LOGS.strip():
+        out = []
+        for item in WEB_LOGS.split():
+            path, _, domain = item.partition("=")
+            out.append((path, domain.lower() or None))
+        return out
+    out = {}
+    if os.path.isdir(APACHE_SITES):
+        for conf in sorted(glob.glob(os.path.join(APACHE_SITES, "*"))):
+            try:
+                with open(conf, errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            for block in re.findall(r"<VirtualHost[^>]*>(.*?)</VirtualHost>", text, re.S | re.I):
+                name = re.search(r"^\s*ServerName\s+(\S+)", block, re.M | re.I)
+                site = name.group(1).lower().split(":")[0] if name else "other"
+                for m in re.finditer(r'^\s*CustomLog\s+("?)([^"\s]+)\1\s+(.+)$', block, re.M | re.I):
+                    path = m.group(2).replace("${APACHE_LOG_DIR}", APACHE_LOG_DIR)
+                    if path.startswith("|") or not os.path.isabs(path):
+                        continue   # piped or relative: not a file we can read
+                    fmt = m.group(3).strip().strip('"')
+                    out.setdefault(path, None if fmt.startswith("vhost") or fmt.startswith("%v") else site)
+        other = os.path.join(APACHE_LOG_DIR, "other_vhosts_access.log")
+        if os.path.exists(other):
+            out.setdefault(other, None)
+    elif os.path.exists(HTTPD_LOG):
+        out[HTTPD_LOG] = None
+    return sorted(out.items())
+
+
+def count_web():
+    """(totals by domain, new file positions, errors), reading each log from
+    where the last run stopped. Writes nothing."""
+    st = _load(_server_file("web.state"), {})
+    st = st if isinstance(st, dict) else {}
+    files = st.get("files") if isinstance(st.get("files"), dict) else {}
+    totals = dict(st.get("totals") or {})
+    new_files, errors = {}, []
+    for path, domain in web_logs():
+        try:
+            info = os.stat(path)
+        except OSError as e:
+            if not os.path.exists(path):
+                continue
+            errors.append(f"{path}: {e.strerror}")
+            continue
+        rec = files.get(path)
+        if not isinstance(rec, dict):
+            off = info.st_size                      # first time: from now on
+        elif rec.get("ino") != info.st_ino or info.st_size < (rec.get("off") or 0):
+            off = 0                                 # rotated: a new file
+        else:
+            off = rec.get("off") or 0
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(off)
+                chunk = fh.read(WEB_READ_MAX)
+        except OSError as e:
+            errors.append(f"{path}: {e.strerror} (install.sh gives unifi-rrd read access)")
+            new_files[path] = rec if isinstance(rec, dict) else {"ino": info.st_ino, "off": info.st_size}
+            continue
+        end = chunk.rfind(b"\n") + 1                # whole lines only
+        for line in chunk[:end].decode("utf-8", "replace").splitlines():
+            d = domain or web_domain(line)
+            if d:
+                totals[d] = totals.get(d, 0) + 1
+        new_files[path] = {"ino": info.st_ino, "off": off + end}
+    return totals, new_files, errors
+
+
+def update_web():
+    totals, files, errors = count_web()
+    if totals:
+        update_dynamic_rrd(_server_file("web.rrd"), {_sds("w", d): n for d, n in totals.items()},
+                           "0:U", "DERIVE")
+        _merge_names(_server_file("web-names.json"), {_sds("w", d): d for d in totals})
+    _save(_server_file("web.state"), {"files": files, "totals": totals})   # after the RRD write
+    if errors:
+        raise Fail("cannot read " + "; ".join(errors))
+
+
+def _web_sources():
+    """[(server, web RRD, names)] for every server that counts requests."""
+    out = []
+    sv = _load(_server_file("server-status.json"), {}) or {}
+    for label, path, names in [(sv.get("host") or "this server", _server_file("web.rrd"),
+                                _server_file("web-names.json"))] + (
+            [((home_machine() or {}).get("title") or "home", _home_file("web.rrd"), _home_file("web-names.json"))]
+            if ROLE == "display" else []) + [
+            (m.get("title") or mid, os.path.join(folder, f"m-{mid}-web.rrd"),
+             os.path.join(folder, f"m-{mid}-names.json")) for _, folder, mid, m in polled_machines()]:
+        if os.path.exists(path) and os.path.realpath(path) not in {os.path.realpath(p) for _, p, _ in out}:
+            out.append((label, path, _load(names, {}) or {}))
+    return out
+
+
+def web_defs(period):
+    """Requests per minute for every domain on every server, stacked."""
+    rows = []
+    for server, path, names in _web_sources():
+        for ds in _rrd_ds(path):
+            if ds.startswith("w"):
+                rows.append((names.get(ds, ds), server, path, ds))
+    count = {}
+    for domain, *_ in rows:
+        count[domain] = count.get(domain, 0) + 1
+    rows.sort(key=lambda r: (r[0] == "other", r[0], r[1]))
+    d = ["COMMENT:                          Current      Average         Peak        Total\\n"]
+    for i, (domain, server, path, ds) in enumerate(rows):
+        q = path.replace(":", "\\:")
+        v = f"w{i}"
+        label = legend(f"{domain} ({server})" if count[domain] > 1 else domain, 0)[:24]
+        d += [f"DEF:{v}r={q}:{ds}:AVERAGE", f"DEF:{v}x={q}:{ds}:MAX",
+              f"CDEF:{v}={v}r,60,*", f"CDEF:{v}m={v}x,60,*",
+              f"VDEF:{v}l={v},LAST", f"VDEF:{v}a={v},AVERAGE", f"VDEF:{v}p={v}m,MAXIMUM",
+              f"VDEF:{v}t={v}r,TOTAL",
+              f"AREA:{v}{DISK_COLORS[i % len(DISK_COLORS)]}C0:{label:<24}" + (":STACK" if i else ""),
+              f"GPRINT:{v}l:%7.1lf/min", f"GPRINT:{v}a:%7.1lf/min", f"GPRINT:{v}p:%7.1lf/min",
+              f"GPRINT:{v}t:%10.0lf\\n"]
+    if len(d) == 1:
+        d.append("COMMENT:No requests counted yet\\n")
+    return ["--vertical-label", "requests per minute", "--lower-limit", "0"], d
 
 
 def proxmox_host_graphs():
@@ -3195,6 +3373,8 @@ def active_graphs():
             graphs.append(("servers-uptime", "Uptime, all servers"))
         if len(_net_sources()) > 1:
             graphs.append(("servers-net", "Network traffic, all servers"))
+        if _web_sources():
+            graphs.append(("servers-web", "Web requests, all sites"))
     if _shows("proxmox"):
         graphs += [(n, t) for n, t, f in PVE_GRAPHS if os.path.exists(_pve_rrd(f))]
     if ELECTRICITY_ZONE and os.path.exists(_el_rrd()):
@@ -3611,6 +3791,8 @@ def graph_defs(name, period="day"):
         return all_uptime_defs()
     if name == "servers-net":
         return all_net_defs()
+    if name == "servers-web":
+        return web_defs(period)
     if name.startswith(("server-", "m-", "h-", "hm-")):
         return server_graph_defs(name)
     r = RRD_FILE.replace(":", "\\:")
@@ -3890,7 +4072,7 @@ def graph_defs(name, period="day"):
 def _graph_prefix(name):
     """What the graph title starts with: the host for server graphs, nothing for
     IKEA graphs (their labels say IKEA or the sensor), the title otherwise."""
-    if name in ("servers-uptime", "servers-net", "electricity"):
+    if name in ("servers-uptime", "servers-net", "servers-web", "electricity"):
         return ""
     if name.startswith("pve-"):
         return "Proxmox "
@@ -4265,7 +4447,7 @@ def write_pages(status):
                 for prefix, _, mid, m in polled_machines()]
             mine = [("__html__", f'<p class="jump">{" ".join(jumps)}</p>'
                                  f'<h2 class="machine" id="this">{host}</h2>')]
-            combined = [g for g in graphs if g[0] in ("servers-uptime", "servers-net")]
+            combined = [g for g in graphs if g[0] in ("servers-uptime", "servers-net", "servers-web")]
             mine = [mine[0][:1] + (mine[0][1].split("<h2")[0],)] + combined + [
                 ("__html__", '<h2' + mine[0][1].split("<h2", 1)[1])]
             sections.append(("server", "Servers", "",
@@ -4543,7 +4725,7 @@ CONFIG_KEYS = {
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
     "ELECTRICITY_ZONE": str, "SITE_NAME": str,
-    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str,
+    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str, "WEB_LOGS": str,
 }
 
 
@@ -5219,7 +5401,7 @@ def create_missing_rrds():
 # run's files in place together, so the display never reads half a file.
 
 PUSH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*(:\d{1,5})?$")
-PUSH_EXCLUDE = (".ssh/", ".*", "*.log", "*.log.*", "*.lock", "health.json", "*.bak-*", "*.tmp",
+PUSH_EXCLUDE = (".ssh/", ".*", "*.log", "*.log.*", "*.lock", "health.json", "web.state", "*.bak-*", "*.tmp",
                 # the display machine's own parts (left over here after a move)
                 "electricity-*", "elpris/")
 PUSH_TIMEOUT = 240
@@ -5345,6 +5527,8 @@ def run(graphs_only, health):
         if DIRIGERA_HUB.strip():
             step(health, "IKEA", lambda: update_ikea_rrds(collect_ikea()))
     if not graphs_only:
+        if web_logs():
+            step(health, "web logs", update_web)
         if SERVER_PAGE:
             step(health, "server", lambda: update_server_rrds(collect_server()))
             if MACHINES:
