@@ -465,7 +465,15 @@ The Servers page has one graph, *Web requests, all sites*, with requests
 per minute for every website on every server, stacked. A site that runs on
 more than one server is shown once per server, as "site (server)".
 
-- **This machine (Apache):** the sites are found in
+- **This machine (Apache), from 2.16:** `install.sh` adds
+  `conf-available/unifi-rrd-hosts.conf`, a `GlobalLog` that writes one line
+  per request on every site with only two things: the site that answered and
+  the name the visitor asked for (no addresses, no pages). Requests count for
+  the name asked for if one of the enabled sites has it as `ServerName` or
+  `ServerAlias` (or it is `SITE_NAME`), so sites that share a config or a log
+  are told apart; `www.x` counts as `x`; anything else (scanners asking for
+  the IP address) counts as "other".
+- **This machine (Apache), without that log:** the sites are found in
   `/etc/apache2/sites-enabled` (each site's `CustomLog`, and
   `other_vhosts_access.log`, whose lines begin with the site's name).
   `install.sh` lets `unifi-rrd` read `/var/log/apache2` with an ACL (the

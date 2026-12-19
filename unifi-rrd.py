@@ -161,7 +161,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.15"
+VERSION = "2.16"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -2042,17 +2042,56 @@ WEB_READ_MAX = 64 << 20        # bytes per log per run; the rest next run
 
 def web_domain(line):
     """The site's name at the start of a log line ("example.com ..." or
-    "example.com:443 ..."); "other" if it isn't a plain host name."""
+    "example.com:443 ..."); "other" if it isn't a plain host name. www.x
+    counts as x."""
     word = line.split(" ", 1)[0]
     if not word:
         return None
     host, sep, port = word.partition(":")
     if sep and port.isdigit():
         word = host
-    word = word.lower()
+    word = word.lower().rstrip(".")
     if len(word) > 253 or not re.fullmatch(r"[a-z0-9._-]+", word):
         return "other"
-    return word
+    return word[4:] if word.startswith("www.") and "." in word[4:] else word
+
+
+APACHE_HOSTS_LOG = "unifi-rrd-hosts.log"
+
+
+def apache_site_names():
+    """Every ServerName and ServerAlias of Apache's enabled sites (www.x as
+    x); "*.x" aliases as ".x". The site of these pages (SITE_NAME) too,
+    since its config file may be readable by root only."""
+    names = {web_domain(SITE_NAME)} if SITE_NAME.strip() else set()
+    for conf in sorted(glob.glob(os.path.join(APACHE_SITES, "*"))):
+        try:
+            with open(conf, errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for m in re.finditer(r"^\s*Server(?:Name|Alias)\s+(.+)$", text, re.M | re.I):
+            for word in m.group(1).split():
+                if word.startswith("*."):
+                    names.add(word[1:].lower())
+                elif "*" not in word and "?" not in word:
+                    d = web_domain(word)
+                    if d and d != "other":
+                        names.add(d)
+    return names
+
+
+def hosts_line_domain(line, names):
+    """A line of unifi-rrd-hosts.log, "<site that answered> <Host asked
+    for>": the name asked for if one of the sites has it, else "other"
+    (scanners asking for the address or names that aren't yours)."""
+    parts = line.split()
+    if len(parts) < 2:
+        return "other"
+    d = web_domain(parts[1])
+    if d in names or any(d.endswith(n) for n in names if n.startswith(".")):
+        return d
+    return "other"
 
 
 def web_logs():
@@ -2066,6 +2105,9 @@ def web_logs():
             out.append((path, domain.lower() or None))
         return out
     out = {}
+    hosts = os.path.join(APACHE_LOG_DIR, APACHE_HOSTS_LOG)
+    if os.path.isdir(APACHE_SITES) and os.path.exists(hosts):
+        return [(hosts, ":hosts")]   # every request, with the name asked for
     if os.path.isdir(APACHE_SITES):
         for conf in sorted(glob.glob(os.path.join(APACHE_SITES, "*"))):
             try:
@@ -2098,6 +2140,7 @@ def count_web():
     files = st.get("files") if isinstance(st.get("files"), dict) else {}
     totals = dict(st.get("totals") or {})
     new_files, errors = {}, []
+    names = None
     for path, domain in web_logs():
         try:
             info = os.stat(path)
@@ -2122,8 +2165,10 @@ def count_web():
             new_files[path] = rec if isinstance(rec, dict) else {"ino": info.st_ino, "off": info.st_size}
             continue
         end = chunk.rfind(b"\n") + 1                # whole lines only
+        if domain == ":hosts" and names is None:
+            names = apache_site_names()
         for line in chunk[:end].decode("utf-8", "replace").splitlines():
-            d = domain or web_domain(line)
+            d = hosts_line_domain(line, names) if domain == ":hosts" else domain or web_domain(line)
             if d:
                 totals[d] = totals.get(d, 0) + 1
         new_files[path] = {"ino": info.st_ino, "off": off + end}

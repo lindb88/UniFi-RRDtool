@@ -87,7 +87,7 @@ HOME_DATA=$DATA/home
 
 [ "$(id -u)" = 0 ] || die "run this as root: first 'su -' (with the dash), then 'sh $0'"
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
-[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/firewall-count.sh" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
+[ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/firewall-count.sh" ] && [ -f "$HERE/apache-unifi-rrd-hosts.conf" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
     die "unifi-rrd.cron, firewall-count.sh or an apache-unifi-rrd*.conf is missing next to install.sh"
 
 if [ -n "$ALLOW_KEY" ]; then
@@ -563,6 +563,19 @@ install -m 755 -o root -g root "$HERE/firewall-count.sh" /usr/local/lib/unifi-rr
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
 APACHE_CONF=/etc/apache2/conf-available/unifi-rrd.conf
 SITE=$(setting SITE_NAME)
+# Requests per site: a log of only the site name each request asked for.
+HOSTS_CONF=/etc/apache2/conf-available/unifi-rrd-hosts.conf
+if ! cmp -s "$HERE/apache-unifi-rrd-hosts.conf" "$HOSTS_CONF"; then
+    install -m 644 "$HERE/apache-unifi-rrd-hosts.conf" "$HOSTS_CONF"
+    a2enconf -q unifi-rrd-hosts
+    if apache2ctl configtest >/dev/null 2>&1; then
+        systemctl reload apache2 2>/dev/null || systemctl restart apache2
+        echo "Apache logs the site name of each request (for the web requests graph)"
+    else
+        a2disconf -q unifi-rrd-hosts
+        echo "WARNING: Apache does not accept GlobalLog (older than 2.4.19?); requests are counted per log file instead"
+    fi
+fi
 if [ "$ROLE" = collector ]; then
     echo "No pages here: the display machine draws them."
     if a2query -c unifi-rrd >/dev/null 2>&1; then
@@ -573,8 +586,11 @@ elif [ -n "$SITE" ]; then
     SITE_CONF=/etc/apache2/sites-available/unifi-rrd.conf
     if [ -e "$SITE_CONF" ]; then
         echo "Keeping your Apache site $SITE_CONF"
+        # No secrets in it; unifi-rrd reads the site names in Apache's sites.
+        chmod 644 "$SITE_CONF" /etc/apache2/sites-available/unifi-rrd-le-ssl.conf 2>/dev/null || true
     else
         sed -e "s|@SITE@|$SITE|g" -e "s|@WEB@|$WEB|g" "$HERE/apache-unifi-rrd-site.conf" > "$SITE_CONF"
+        chmod 644 "$SITE_CONF"
         a2enmod -q headers >/dev/null 2>&1 || true
         a2ensite -q unifi-rrd
         if apache2ctl configtest >/dev/null 2>&1; then

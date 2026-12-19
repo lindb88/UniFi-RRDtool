@@ -2215,7 +2215,7 @@ class WebTests(Base):
         time.sleep(1.05)
         self.m.update_web()
         totals = json.loads(read(self.m._server_file("web.state")))["totals"]
-        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 1, "www.lindb.net": 1})
+        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 2})
         self.log(self.other, "lindb.net:443 half a line")                  # complete
         with open(self.other, "a") as fh:
             fh.write("lindb.net:443 not finished")                     # no newline yet
@@ -2224,12 +2224,12 @@ class WebTests(Base):
         time.sleep(1.05)
         self.m.update_web()
         totals = json.loads(read(self.m._server_file("web.state")))["totals"]
-        self.assertEqual(totals, {"status.lindb.net": 3, "lindb.net": 2, "www.lindb.net": 1})
+        self.assertEqual(totals, {"status.lindb.net": 3, "lindb.net": 3})
         with open(self.other, "a") as fh:
             fh.write("\n")
         time.sleep(1.05)
         self.m.update_web()
-        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"]["lindb.net"], 3)
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"]["lindb.net"], 4)
         rows = self.rows(self.m._server_file("web.rrd"))
         self.assertEqual(len(rows), 3)   # the first run had nothing to write
 
@@ -2269,6 +2269,25 @@ class WebTests(Base):
         self.assertEqual(labels, ["lindb.net (reaper)", "lindb.net (wraith)", "reaper.lindb.net (reaper)",
                                   "status.lindb.net (wraith)"])
         self.assertIn(("servers-web", "Web requests, all sites"), self.m.active_graphs())
+
+    def test_counts_by_the_name_asked_for(self):
+        with open(os.path.join(self.sites, "lindb.conf"), "w") as fh:
+            fh.write("<VirtualHost *:443>\n ServerName lindb.net\n ServerAlias www.lindb.net\n"
+                     " CustomLog ${APACHE_LOG_DIR}/lindb.net-access.log combined\n</VirtualHost>\n")
+        os.chmod(os.path.join(self.sites, "unifi-rrd.conf"), 0)   # root's only, as on wraith
+        self.m.SITE_NAME = "status.lindb.net"
+        hosts = os.path.join(self.logs, "unifi-rrd-hosts.log")
+        open(hosts, "w").close()
+        self.assertEqual(self.m.web_logs(), [(hosts, ":hosts")])
+        self.m.update_web()
+        self.log(hosts, "wraith.lindb.net status.lindb.net", "lindb.net www.lindb.net",
+                 "lindb.net LINDB.NET:443", "wraith.lindb.net 203.0.113.9", "wraith.lindb.net evil.example",
+                 "wraith.lindb.net", "status.lindb.net status.lindb.net")
+        self.log(self.status, "1.2.3.4 - - [x] \"GET / HTTP/1.1\" 200 1")   # not read twice
+        time.sleep(1.05)
+        self.m.update_web()
+        totals = json.loads(read(self.m._server_file("web.state")))["totals"]
+        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 2, "other": 3})
 
     def test_display_shows_the_collectors_sites(self):
         home = os.path.join(self.tmp, "home")
