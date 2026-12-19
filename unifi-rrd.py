@@ -157,7 +157,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.13"
+VERSION = "2.14"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -4141,14 +4141,19 @@ body { font: 15px/1.4 system-ui, sans-serif; margin: 0; background: #F3F4F6; col
 header { background: #111827; color: #F9FAFB; padding: 14px 20px; display: flex;
          flex-wrap: wrap; align-items: center; gap: 12px 24px; }
 header h1 { font-size: 18px; margin: 0; font-weight: 600; }
-nav { display: flex; gap: 4px; }
+nav { display: flex; flex-wrap: wrap; gap: 4px; }
 nav a { color: #D1D5DB; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
 nav a:hover { background: #374151; color: #fff; }
 nav a.on { background: #2563EB; color: #fff; }
 nav.site { padding-right: 16px; margin-right: 4px; border-right: 1px solid #374151; }
 nav.site a.on { background: #F9FAFB; color: #111827; }
 nav.site:last-child { border-right: 0; }
-@media (max-width: 600px) { nav.site { border-right: 0; padding-right: 0; } }
+@media (max-width: 600px) {
+  header { padding: 12px 14px; }
+  nav a { padding: 6px 10px; }
+  nav.site { border-right: 0; padding-right: 0; margin-right: 0; }
+  main { padding: 12px 10px; }
+}
 main { max-width: 920px; margin: 0 auto; padding: 16px; }
 section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
           box-shadow: 0 1px 2px rgba(0,0,0,.06); }
@@ -4160,7 +4165,7 @@ footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24
 .status b { font-size: 26px; font-weight: 600; }
 .status span { font-weight: 600; }
 .status small { color: #6B7280; font-size: 12px; }
-@media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr) !important; } }
 .tw { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #E5E7EB; white-space: nowrap; }
