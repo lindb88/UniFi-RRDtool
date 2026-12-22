@@ -2354,6 +2354,111 @@ class FirewallTests(Base):
         self.assertIsNone(m["blocked"])
 
 
+# ---------------------------------------- password except from home --
+
+class HomeAccessTests(Base):
+    def setUp(self):
+        super().setUp()
+        import importlib.machinery
+        import importlib.util
+        self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        loader = importlib.machinery.SourceFileLoader("home_access", os.path.join(self.root, "home-access.py"))
+        self.h = importlib.util.module_from_spec(importlib.util.spec_from_loader("home_access", loader))
+        loader.exec_module(self.h)
+
+    def test_only_fresh_public_addresses(self):
+        now = time.time()
+        rep = {"time": now, "ipv4": ["8.8.8.8", "192.168.1.1", "100.64.1.1", "8.8.8.8\nRequire all granted", 7],
+               "ipv6": ["2600:1234:5678:9abc::/64", "2a00::/16", "fd00::/64", "::/0", "2600:1234:5678:9abc::1/64"]}
+        self.assertEqual(self.h.home_networks(rep, now), ["2600:1234:5678:9abc::/64", "8.8.8.8"])
+        for bad in (dict(rep, time=now - 4000), dict(rep, time=now + 500), dict(rep, time="x"), {}, None):
+            self.assertEqual(self.h.home_networks(bad, now), [])
+        self.assertNotIn("\nRequire", self.h.rule([]))
+
+    def test_report_file_is_not_followed_or_trusted(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink("/etc/passwd", link)
+        self.assertIsNone(self.h.read_report(link))
+        big = os.path.join(self.tmp, "big")
+        with open(big, "w") as fh:
+            fh.write("[" + "1," * 5000 + "1]")
+        self.assertIsNone(self.h.read_report(big))
+        self.assertIsNone(self.h.read_report(self.tmp))
+
+    def test_collector_reports_home(self):
+        self.m.ROLE = "collector"
+        self.m._own_ipv6_prefixes = lambda: ["2600:1234:5678:9abc::/64"]
+        self.m.send_home_address({"wan_ip": ["8.8.8.8", "100.64.0.9", "junk"]})
+        rep = json.loads(read(self.m._server_file("home-address.json")))
+        self.assertEqual((rep["ipv4"], rep["ipv6"]), (["8.8.8.8"], ["2600:1234:5678:9abc::/64"]))
+        self.assertEqual(self.h.home_networks(rep), ["2600:1234:5678:9abc::/64", "8.8.8.8"])
+        self.m._own_ipv6_prefixes = lambda: []
+        self.m.send_home_address({"wan_ip": ["100.64.0.9"]})
+        rep = json.loads(read(self.m._server_file("home-address.json")))
+        self.assertEqual(self.h.home_networks(rep), [])
+
+    def protect(self, configtest_ok=True, answer=401):
+        """Runs install.sh's --protect block in a sandbox with fake tools."""
+        t = self.tmp
+        text = read(os.path.join(self.root, "install.sh"))
+        block = text[text.index("ACCESS_CONF=/etc/apache2"):text.index('if [ -n "$ALLOW_KEY" ]; then')]
+        for old, new in (("/etc/apache2", f"{t}/apache2"), ("/etc/cron.d", f"{t}/cron.d"),
+                         ("/usr/local/lib/unifi-rrd", f"{t}/lib"), ("-o root -g root ", ""),
+                         ("chown root:www-data", "true")):
+            block = block.replace(old, new)
+        for d in ("apache2/sites-available", "apache2/conf-available", "cron.d", "bin", "home"):
+            os.makedirs(os.path.join(t, d), exist_ok=True)
+        fakes = {"apache2ctl": "exit 0" if configtest_ok else "exit 1", "systemctl": f'echo "$@" >> {t}/systemctl.log',
+                 "a2enmod": "exit 0", "a2enconf": "exit 0", "a2disconf": f"echo off >> {t}/disconf",
+                 "curl": 'case "$*" in *--resolve*) printf %s ;; *) exit 22 ;; esac' % answer,
+                 "sleep": "exit 0", "htpasswd": 'echo "$4:hash" > "$3"'}
+        for name, body in fakes.items():
+            with open(os.path.join(t, "bin", name), "w") as fh:
+                fh.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(t, "bin", name), 0o755)
+        for name in ("unifi-rrd.conf", "unifi-rrd-le-ssl.conf"):
+            path = os.path.join(t, "apache2/sites-available", name)
+            if not os.path.exists(path):
+                shutil.copy(os.path.join(self.root, "apache-unifi-rrd-site.conf"), path)
+        with open(os.path.join(t, "home", "home-address.json"), "w") as fh:
+            json.dump({"time": time.time(), "ipv4": ["8.8.8.8"], "ipv6": []}, fh)
+        script = ("set -eu\nPROTECT=yes; CONF=x; HERE=%s; HOME_DATA=%s/home\nPATH=%s/bin:$PATH\n"
+                  "say() { echo \"$*\"; }\ndie() { echo \"DIE $*\"; exit 1; }\nsetting() { echo display; }\n"
+                  "ask() { REPLY=$2; }\n" % (self.root, t, t)) + block
+        return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+
+    def test_protect_changes_both_sites_and_can_run_again(self):
+        r = self.protect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        sites = os.path.join(self.tmp, "apache2/sites-available")
+        for name in ("unifi-rrd.conf", "unifi-rrd-le-ssl.conf"):
+            conf = read(os.path.join(sites, name))
+            live = "\n".join(x for x in conf.splitlines() if not x.lstrip().startswith("#"))
+            self.assertIn("Include %s/apache2/unifi-rrd-access.conf" % self.tmp, live)
+            self.assertNotIn("Require all granted", live)
+            self.assertIn("Require all denied", live)
+        cf = read(os.path.join(self.tmp, "apache2/conf-available/unifi-rrd-cloudflare.conf"))
+        self.assertEqual(cf.count("RemoteIPTrustedProxy"), 22)
+        self.assertIn("Require ip 8.8.8.8", read(os.path.join(self.tmp, "apache2/unifi-rrd-home.conf")))
+        before = sorted(os.listdir(sites))
+        self.assertEqual(self.protect().returncode, 0)
+        self.assertEqual(sorted(os.listdir(sites)), before)
+        self.assertEqual(read(os.path.join(self.tmp, "cron.d/unifi-rrd")).count("home-access"), 1)
+
+    def test_protect_says_so_if_the_page_is_still_public(self):
+        r = self.protect(answer=200)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("may still be PUBLIC", r.stdout)
+        self.assertNotIn("Done:", r.stdout)
+
+    def test_protect_is_undone_if_apache_refuses(self):
+        r = self.protect(configtest_ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("put back", r.stdout)
+        conf = read(os.path.join(self.tmp, "apache2/sites-available/unifi-rrd.conf"))
+        self.assertEqual(conf, read(os.path.join(self.root, "apache-unifi-rrd-site.conf")))
+
+
 # ------------------------------------------------ graph definitions --
 
 RPN_OPS = set("""+ - * / % ADDNAN LT LE GT GE EQ NE IF UN ISINF MIN MAX MINNAN MAXNAN LIMIT DUP POP EXC

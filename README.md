@@ -249,6 +249,30 @@ from home came, and polls reaper.
 To change wraith's address or ghost's target later, run the same command
 with `--reconfigure` added.
 
+### A password from the internet, none from home
+
+On the display machine, once its site works:
+
+    sh install.sh --protect
+
+It asks for a user name and password, and from then on the pages need them,
+except from home. Then update the collector too, so that it reports home.
+
+- **Home's address** is kept up to date by itself: the collector sends the
+  gateway's internet address (from the UniFi health report) and the /64 of
+  its own IPv6 address with the data, and `home-access.py` (root, every 5
+  minutes) writes them to `/etc/apache2/unifi-rrd-home.conf`. Only public
+  addresses are accepted. If no report has come for an hour, home needs the
+  password too. Another VLAN has another IPv6 /64, so it gets the question.
+  Everyone who shares home's internet address (guests on its Wi-Fi, a VPN
+  that ends at home) gets in without the password.
+- **Cloudflare:** the visitor's address is read from `CF-Connecting-IP`,
+  only on connections from Cloudflare's own addresses. The pages are sent
+  with `Cache-Control: private, no-store`, so that Cloudflare doesn't hand
+  out cached graphs; purge its cache once after turning this on.
+- **Users:** `htpasswd -B /etc/apache2/unifi-rrd.htpasswd NAME`.
+- The site files are backed up as `*.bak-DATE` next to the originals.
+
 ## Moving to another server (e.g. from Debian to OpenBSD)
 
 Everything moves with its history: graphs, data usage, records, settings,

@@ -64,6 +64,7 @@ RECONF=no
 IMPORT=
 ROLE_ARG=
 ALLOW_KEY=
+PROTECT=no
 while [ $# -gt 0 ]; do
     case $1 in
         --reconfigure) RECONF=yes ;;
@@ -73,7 +74,8 @@ while [ $# -gt 0 ]; do
         --collector) ROLE_ARG=collector ;;
         --allow-collector) [ $# -ge 2 ] || die "--allow-collector needs the collector's public key line"
                   ALLOW_KEY=$2; shift ;;
-        *) die "unknown option $1 (options: --reconfigure, --import FILE, --display, --collector, --allow-collector KEY)" ;;
+        --protect) PROTECT=yes ;;
+        *) die "unknown option $1 (options: --reconfigure, --import FILE, --display, --collector, --allow-collector KEY, --protect)" ;;
     esac
     shift
 done
@@ -89,6 +91,106 @@ HOME_DATA=$DATA/home
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
 [ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/firewall-count.sh" ] && [ -f "$HERE/apache-unifi-rrd-hosts.conf" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
     die "unifi-rrd.cron, firewall-count.sh or an apache-unifi-rrd*.conf is missing next to install.sh"
+
+# --protect: the pages need a password, except from home (whose addresses
+# the collector reports; home-access.py turns them into Apache's rule).
+ACCESS_CONF=/etc/apache2/unifi-rrd-access.conf
+HOME_RULE=/etc/apache2/unifi-rrd-home.conf
+HTPASSWD=/etc/apache2/unifi-rrd.htpasswd
+HOME_ACCESS=/usr/local/lib/unifi-rrd/home-access
+HOME_CRON="1-59/5 * * * * root $HOME_ACCESS $HOME_DATA/home-address.json $HOME_RULE"
+# Cloudflare's proxies (www.cloudflare.com/ips, last changed Sep 2023); the
+# current list is fetched when --protect runs and this is the fallback.
+CF_RANGES="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18
+108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17
+162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22
+2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
+
+if [ "$PROTECT" = yes ]; then
+    [ "$(setting ROLE)" = display ] || die "--protect is for the display machine (ROLE = display in $CONF)"
+    SITE_FILES=
+    for f in /etc/apache2/sites-available/unifi-rrd.conf /etc/apache2/sites-available/unifi-rrd-le-ssl.conf; do
+        [ -f "$f" ] && SITE_FILES="$SITE_FILES $f"
+    done
+    [ -n "$SITE_FILES" ] || die "no Apache site for the pages (install with SITE_NAME first)"
+    [ -f "$HERE/home-access.py" ] && [ -f "$HERE/apache-unifi-rrd-access.conf" ] ||
+        die "home-access.py or apache-unifi-rrd-access.conf is missing next to install.sh"
+
+    say "Password from the internet, none from home"
+    # 1. Behind Cloudflare, the visitor's address is in CF-Connecting-IP; it is
+    #    believed only on connections that come from Cloudflare's own addresses.
+    ranges=
+    if command -v curl >/dev/null 2>&1; then
+        ranges=$( { curl -fsS --max-time 15 https://www.cloudflare.com/ips-v4; echo;
+                    curl -fsS --max-time 15 https://www.cloudflare.com/ips-v6; echo; } 2>/dev/null |
+                  grep -E '^[0-9a-fA-F:.]+/[0-9]{1,3}$' || true)
+    fi
+    if [ "$(printf '%s\n' "$ranges" | grep -c /)" -lt 10 ]; then
+        echo "(could not fetch Cloudflare's address list; using the built-in one)"
+        ranges=$CF_RANGES
+    fi
+    {
+        echo "# Installed by install.sh --protect: the visitor's real address behind"
+        echo "# Cloudflare's proxy, believed only from Cloudflare's addresses below."
+        echo "RemoteIPHeader CF-Connecting-IP"
+        for r in $ranges; do echo "RemoteIPTrustedProxy $r"; done
+    } > /etc/apache2/conf-available/unifi-rrd-cloudflare.conf
+    chmod 644 /etc/apache2/conf-available/unifi-rrd-cloudflare.conf
+    a2enmod -q remoteip headers auth_basic authn_file authz_user >/dev/null
+    a2enconf -q unifi-rrd-cloudflare >/dev/null
+
+    # 2. The users and passwords (bcrypt), readable by Apache only.
+    if [ -s "$HTPASSWD" ]; then
+        echo "Keeping the users in $HTPASSWD (add or change one: htpasswd -B $HTPASSWD NAME)"
+    else
+        ask "User name for the pages" "status"
+        echo "Choose its password (typed twice, not shown):"
+        htpasswd -c -B "$HTPASSWD" "$REPLY" || die "htpasswd failed; nothing was changed in Apache's sites"
+    fi
+    chown root:www-data "$HTPASSWD"
+    chmod 640 "$HTPASSWD"
+
+    # 3. The rule, and the job that keeps home's addresses in it up to date.
+    install -m 644 "$HERE/apache-unifi-rrd-access.conf" "$ACCESS_CONF"
+    [ -f "$HOME_RULE" ] || printf '# (no report from home yet: everyone needs the password)\n' > "$HOME_RULE"
+    chmod 644 "$HOME_RULE"
+    install -d -m 755 -o root -g root /usr/local/lib/unifi-rrd
+    install -m 755 -o root -g root "$HERE/home-access.py" "$HOME_ACCESS"
+    grep -qxF "$HOME_CRON" /etc/cron.d/unifi-rrd 2>/dev/null || echo "$HOME_CRON" >> /etc/cron.d/unifi-rrd
+
+    # 4. The sites use the rule instead of "Require all granted" (backups kept).
+    stamp=$(date +%Y%m%d-%H%M%S)
+    # Only live lines count: the file's comments mention both.
+    for f in $SITE_FILES; do
+        grep -Eq "^[[:space:]]*(Include $ACCESS_CONF|Require all granted)" "$f" ||
+            die "$f has no 'Require all granted' to replace; add 'Include $ACCESS_CONF' in its <Directory> yourself"
+    done
+    for f in $SITE_FILES; do
+        grep -Eq '^[[:space:]]*Require all granted' "$f" || continue
+        cp -p "$f" "$f.bak-$stamp"
+        sed -i "s|^\\([[:space:]]*\\)Require all granted.*|\\1Include $ACCESS_CONF|" "$f"
+    done
+    "$HOME_ACCESS" "$HOME_DATA/home-address.json" "$HOME_RULE" >/dev/null 2>&1 || true
+    if apache2ctl configtest >/dev/null 2>&1; then
+        systemctl reload apache2
+    else
+        for f in $SITE_FILES; do [ -f "$f.bak-$stamp" ] && mv "$f.bak-$stamp" "$f"; done
+        a2disconf -q unifi-rrd-cloudflare
+        apache2ctl configtest || true
+        die "Apache did not accept it (see above); the sites were put back as they were"
+    fi
+    # Ask for the page as a stranger would (this machine is not home).
+    sleep 2
+    P_SITE=$(setting SITE_NAME)
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 15 --resolve "$P_SITE:443:127.0.0.1" "https://$P_SITE/" || true)
+    [ "$code" = 401 ] ||
+        die "the page answered '$code' without a password instead of 401: it may still be PUBLIC. Send this message and $SITE_FILES (backups: *.bak-$stamp)"
+    echo "Checked: without a password the page is refused (401)."
+    echo "Done: from the internet the pages ask for a password; from home they don't,"
+    echo "once the collector has sent home's address (within 5 minutes, after it is updated)."
+    echo "Now home: $(grep '^Require' "$HOME_RULE" || echo 'not known yet')"
+    exit 0
+fi
 
 if [ -n "$ALLOW_KEY" ]; then
     # On the display machine: let the collector at home send its data.
@@ -561,6 +663,10 @@ install -d -m 755 -o root -g root /usr/local/lib/unifi-rrd
 install -m 755 -o root -g root "$HERE/firewall-count.sh" /usr/local/lib/unifi-rrd/firewall-count
 /usr/local/lib/unifi-rrd/firewall-count || echo "WARNING: could not count the firewall's blocked packets"
 install -m 644 "$HERE/unifi-rrd.cron" /etc/cron.d/unifi-rrd
+if [ -f "$ACCESS_CONF" ]; then   # --protect was used: keep home's rule up to date
+    install -m 755 -o root -g root "$HERE/home-access.py" "$HOME_ACCESS"
+    echo "$HOME_CRON" >> /etc/cron.d/unifi-rrd
+fi
 if [ "$ROLE" = display ]; then
     # The collector runs on :00, :05, ... and sends its data a few seconds
     # later: run a minute after it, so the pages show its newest data.

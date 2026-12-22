@@ -142,6 +142,7 @@ import glob
 import hashlib
 import html
 import io
+import ipaddress
 import logging
 import logging.handlers
 import http.client
@@ -161,7 +162,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.18"
+VERSION = "2.19"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -426,6 +427,11 @@ def collect(key):
             results.append("failed")
             drops_complete = False
             continue
+        for sub in h.get("data") or []:
+            # The gateway's internet address, for a display machine that lets
+            # home in without a password (send_home_address). Optional field.
+            if isinstance(sub, dict) and sub.get("subsystem") == "wan" and isinstance(sub.get("wan_ip"), str):
+                v.setdefault("wan_ip", []).append(sub["wan_ip"][:45])
         www = [sub for sub in h.get("data") or [] if isinstance(sub, dict) and sub.get("subsystem") == "www"]
         if not www:
             results.append("none")
@@ -2266,6 +2272,48 @@ def update_firewall():
     if n is None:
         raise Fail(f"no count in {FIREWALL_FILE}")
     update_dynamic_rrd(_server_file("firewall.rrd"), {"blocked": n}, "0:U", "DERIVE")
+
+
+def _own_ipv6_prefixes():
+    """The global IPv6 /64s of this machine's addresses (from the kernel's
+    list), i.e. the home network's, for devices that reach the display
+    machine over IPv6. Temporary addresses are in the same /64."""
+    nets = set()
+    try:
+        with open("/proc/net/if_inet6") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    for line in lines:
+        f = line.split()
+        if len(f) < 6 or f[5] == "lo":
+            continue
+        try:
+            addr = ipaddress.IPv6Address(int(f[0], 16))
+        except ValueError:
+            continue
+        if addr.is_global:
+            nets.add(str(ipaddress.IPv6Network((addr, 64), strict=False)))
+    return sorted(nets)
+
+
+def send_home_address(v):
+    """On a collector: write home-address.json, sent to the display machine
+    with the data. It holds only the home's public addresses, which the
+    display's Apache lets in without a password (see home-access.py)."""
+    v4 = []
+    for a in (v or {}).get("wan_ip") or []:
+        try:
+            ip = ipaddress.IPv4Address(a)
+        except ValueError:
+            continue
+        if ip.is_global and str(ip) not in v4:
+            v4.append(str(ip))
+    v6 = _own_ipv6_prefixes()
+    _save(_server_file("home-address.json"), {"time": int(time.time()), "ipv4": v4, "ipv6": v6})
+    if not v4 and not v6:
+        # Not a failure: only a display with --protect uses it.
+        log.info("home address: no public one found (the gateway reports none, or it is behind CGNAT)")
 
 
 def proxmox_host_graphs():
@@ -5603,6 +5651,8 @@ def run(graphs_only, health):
             step(health, "access points", update_ap_rrd, v)
             step(health, "internet", update_internet_rrd, v)
             step(health, "status box", save_status, v)
+            if ROLE == "collector":
+                step(health, "home address", send_home_address, v)
             if not v["gateways"]:
                 health.fail("WAN counters", "no gateway with WAN counters found")
             else:
