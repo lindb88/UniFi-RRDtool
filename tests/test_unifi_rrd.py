@@ -2397,19 +2397,21 @@ class HomeAccessTests(Base):
         rep = json.loads(read(self.m._server_file("home-address.json")))
         self.assertEqual(self.h.home_networks(rep), [])
 
-    def protect(self, configtest_ok=True, answer=401):
+    def protect(self, configtest_ok=True, answer=401, jail_ok=True):
         """Runs install.sh's --protect block in a sandbox with fake tools."""
         t = self.tmp
         text = read(os.path.join(self.root, "install.sh"))
         block = text[text.index("ACCESS_CONF=/etc/apache2"):text.index('if [ -n "$ALLOW_KEY" ]; then')]
         for old, new in (("/etc/apache2", f"{t}/apache2"), ("/etc/cron.d", f"{t}/cron.d"),
                          ("/usr/local/lib/unifi-rrd", f"{t}/lib"), ("-o root -g root ", ""),
+                         ("/etc/fail2ban", f"{t}/fail2ban"), ("/var/log/apache2", t), ("-o root -g adm ", ""),
                          ("chown root:www-data", "true")):
             block = block.replace(old, new)
-        for d in ("apache2/sites-available", "apache2/conf-available", "cron.d", "bin", "home"):
+        for d in ("apache2/sites-available", "apache2/conf-available", "cron.d", "bin", "home",
+                  "fail2ban/filter.d", "fail2ban/action.d", "fail2ban/jail.d"):
             os.makedirs(os.path.join(t, d), exist_ok=True)
         fakes = {"apache2ctl": "exit 0" if configtest_ok else "exit 1", "systemctl": f'echo "$@" >> {t}/systemctl.log',
-                 "a2enmod": "exit 0", "a2enconf": "exit 0", "a2disconf": f"echo off >> {t}/disconf",
+                 "fail2ban-client": "exit 0" if jail_ok else "exit 1", "a2enmod": "exit 0", "a2enconf": "exit 0", "a2disconf": f"echo off >> {t}/disconf",
                  "curl": 'case "$*" in *--resolve*) printf %s ;; *) exit 22 ;; esac' % answer,
                  "sleep": "exit 0", "htpasswd": 'echo "$4:hash" > "$3"'}
         for name, body in fakes.items():
@@ -2463,6 +2465,14 @@ class HomeAccessTests(Base):
         self.assertEqual(self.protect().returncode, 0)
         self.assertEqual(sorted(os.listdir(sites)), before)
         self.assertEqual(read(os.path.join(self.tmp, "cron.d/unifi-rrd")).count("home-access"), 1)
+
+    def test_protect_sets_up_bans_or_says_they_are_off(self):
+        r = self.protect()
+        self.assertIn("Bans on", r.stdout)
+        self.assertIn("bantime.increment = true", read(os.path.join(self.tmp, "fail2ban/jail.d/unifi-rrd.conf")))
+        r = self.protect(jail_ok=False)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("bans are OFF", r.stdout)
 
     def test_protect_says_so_if_the_page_is_still_public(self):
         r = self.protect(answer=200)

@@ -272,6 +272,14 @@ except from home. Then update the collector too, so that it reports home.
   out cached graphs; purge its cache once after turning this on.
 - **Users:** `htpasswd -B /etc/apache2/unifi-rrd.htpasswd NAME`.
 - The site files are backed up as `*.bak-DATE` next to the originals.
+- **Bans:** 3 wrong passwords within an hour and that address is refused for
+  1 hour, then 2, 4, 8, ... up to 30 days, by fail2ban (jail `unifi-rrd`,
+  installed if missing; a new install leaves SSH alone). Apache does the
+  refusing, not the firewall, which only sees Cloudflare. See the bans:
+  `fail2ban-client status unifi-rrd`; let one in: `fail2ban-client set
+  unifi-rrd unbanip ADDRESS`. fail2ban's memory of past bans is raised to
+  30 days for all its jails. Each IPv6 address counts by itself, and one
+  visitor can have many, so choose a long password anyway.
 
 ## Moving to another server (e.g. from Debian to OpenBSD)
 

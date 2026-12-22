@@ -113,8 +113,8 @@ if [ "$PROTECT" = yes ]; then
         [ -f "$f" ] && SITE_FILES="$SITE_FILES $f"
     done
     [ -n "$SITE_FILES" ] || die "no Apache site for the pages (install with SITE_NAME first)"
-    [ -f "$HERE/home-access.py" ] && [ -f "$HERE/apache-unifi-rrd-access.conf" ] ||
-        die "home-access.py or apache-unifi-rrd-access.conf is missing next to install.sh"
+    [ -f "$HERE/home-access.py" ] && [ -f "$HERE/apache-unifi-rrd-access.conf" ] && [ -f "$HERE/fail2ban/jail.conf" ] ||
+        die "home-access.py, apache-unifi-rrd-access.conf or fail2ban/ is missing next to install.sh"
 
     say "Password from the internet, none from home"
     # 1. Behind Cloudflare, the visitor's address is in CF-Connecting-IP; it is
@@ -179,6 +179,32 @@ if [ "$PROTECT" = yes ]; then
         apache2ctl configtest || true
         die "Apache did not accept it (see above); the sites were put back as they were"
     fi
+    # 5. Wrong passwords: 3 within an hour is a ban, longer each time.
+    bans=no
+    if ! command -v fail2ban-client >/dev/null 2>&1; then
+        # Debian's package also starts guarding SSH. That is not what was
+        # asked for (and could lock someone out), so a new install doesn't.
+        install -d -m 755 /etc/fail2ban/jail.d
+        printf '# Written by unifi-rrd install.sh when it installed fail2ban: remove this\n# file to let fail2ban guard SSH too.\n[sshd]\nenabled = false\n' \
+            > /etc/fail2ban/jail.d/unifi-rrd-no-sshd.conf
+        chmod 644 /etc/fail2ban/jail.d/unifi-rrd-no-sshd.conf
+        apt-get install -y fail2ban >/dev/null || echo "WARNING: could not install fail2ban"
+    fi
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        install -m 644 "$HERE/fail2ban/filter.conf" /etc/fail2ban/filter.d/unifi-rrd.conf
+        install -m 644 "$HERE/fail2ban/action.conf" /etc/fail2ban/action.d/unifi-rrd.conf
+        install -m 644 "$HERE/fail2ban/jail.conf" /etc/fail2ban/jail.d/unifi-rrd.conf
+        install -d -m 755 /etc/fail2ban/fail2ban.d
+        install -m 644 "$HERE/fail2ban/memory.conf" /etc/fail2ban/fail2ban.d/unifi-rrd.conf
+        [ -e /var/log/apache2/unifi-rrd-error.log ] ||
+            install -m 640 -o root -g adm /dev/null /var/log/apache2/unifi-rrd-error.log
+        systemctl enable fail2ban >/dev/null 2>&1 || true
+        systemctl restart fail2ban || true
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            fail2ban-client status unifi-rrd >/dev/null 2>&1 && { bans=yes; break; }
+            sleep 1
+        done
+    fi
     # Ask for the page as a stranger would (this machine is not home).
     sleep 2
     P_SITE=$(setting SITE_NAME)
@@ -186,6 +212,12 @@ if [ "$PROTECT" = yes ]; then
     [ "$code" = 401 ] ||
         die "the page answered '$code' without a password instead of 401: it may still be PUBLIC. Send this message and $SITE_FILES (backups: *.bak-$stamp)"
     echo "Checked: without a password the page is refused (401)."
+    if [ "$bans" = yes ]; then
+        echo "Bans on: 3 wrong passwords within an hour = 1 hour out, doubling each time (at most 30 days)."
+    else
+        echo "WARNING: the password works, but bans are OFF: fail2ban is not running the unifi-rrd jail."
+        echo "  See why: journalctl -u fail2ban -n 20 --no-pager"
+    fi
     echo "Done: from the internet the pages ask for a password; from home they don't,"
     echo "once the collector has sent home's address (within 5 minutes, after it is updated)."
     echo "Now home: $(grep '^Require' "$HOME_RULE" || echo 'not known yet')"

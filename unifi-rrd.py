@@ -162,7 +162,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.20"
+VERSION = "2.21"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
