@@ -65,6 +65,7 @@ IMPORT=
 ROLE_ARG=
 ALLOW_KEY=
 PROTECT=no
+HOMEPAGE=
 while [ $# -gt 0 ]; do
     case $1 in
         --reconfigure) RECONF=yes ;;
@@ -75,7 +76,9 @@ while [ $# -gt 0 ]; do
         --allow-collector) [ $# -ge 2 ] || die "--allow-collector needs the collector's public key line"
                   ALLOW_KEY=$2; shift ;;
         --protect) PROTECT=yes ;;
-        *) die "unknown option $1 (options: --reconfigure, --import FILE, --display, --collector, --allow-collector KEY, --protect)" ;;
+        --homepage) [ $# -ge 2 ] || die "--homepage needs the site's name, e.g. --homepage example.net"
+                  HOMEPAGE=$2; shift ;;
+        *) die "unknown option $1 (options: --reconfigure, --import FILE, --display, --collector, --allow-collector KEY, --protect, --homepage SITE)" ;;
     esac
     shift
 done
@@ -91,6 +94,54 @@ HOME_DATA=$DATA/home
 [ -f "$HERE/unifi-rrd.py" ] || die "unifi-rrd.py not found next to install.sh"
 [ -f "$HERE/unifi-rrd.cron" ] && [ -f "$HERE/firewall-count.sh" ] && [ -f "$HERE/apache-unifi-rrd-hosts.conf" ] && [ -f "$HERE/apache-unifi-rrd.conf" ] && [ -f "$HERE/apache-unifi-rrd-site.conf" ] ||
     die "unifi-rrd.cron, firewall-count.sh or an apache-unifi-rrd*.conf is missing next to install.sh"
+
+# --homepage SITE: put homepage/index.html on another site of this Apache, with
+# live numbers from here (only what public_status() in unifi-rrd.py picks).
+if [ -n "$HOMEPAGE" ]; then
+    [ -f "$CONF" ] || die "run install.sh without options first"
+    [ -f "$HERE/homepage/index.html" ] || die "homepage/index.html is missing next to install.sh"
+    grep -q '^PUBLIC_FILE = ' "$BIN" 2>/dev/null || die "update first: run install.sh without options, then this again"
+    # The site's own folder, from Apache's enabled sites; not one it shares.
+    DOC=$(python3 -I - "$HOMEPAGE" /etc/apache2/sites-enabled <<'EOF'
+import glob, os, re, sys
+want, mine, others = sys.argv[1].lower(), set(), set()
+for conf in glob.glob(os.path.join(sys.argv[2], "*")):
+    text = open(conf, errors="replace").read()
+    for block in re.findall(r"^\s*<VirtualHost[^>]*>(.*?)^\s*</VirtualHost>", text, re.S | re.M | re.I):
+        name = re.search(r"^\s*ServerName\s+(\S+)", block, re.M | re.I)
+        root = re.search(r'^\s*DocumentRoot\s+"?([^"\s]+)', block, re.M | re.I)
+        if root and name:
+            same = name.group(1).lower().split(":")[0] == want
+            (mine if same else others).add(os.path.normpath(root.group(1)))
+if len(mine) != 1:
+    sys.exit("found %d folders for the site %s in Apache's enabled sites" % (len(mine), want))
+if mine & others:
+    sys.exit("%s is also another site's folder" % mine.pop())
+print(mine.pop())
+EOF
+    ) || die "could not tell which folder $HOMEPAGE uses (see above)"
+    [ -d "$DOC" ] || die "$DOC does not exist"
+
+    say "Page for $HOMEPAGE in $DOC"
+    if [ -e "$DOC/index.html" ] && ! cmp -s "$HERE/homepage/index.html" "$DOC/index.html"; then
+        install -d -m 750 /var/backups/unifi-rrd
+        OLD=/var/backups/unifi-rrd/$HOMEPAGE-index.html.$(date +%Y%m%d-%H%M%S)
+        cp -p "$DOC/index.html" "$OLD"
+        echo "The old page is saved as $OLD"
+    fi
+    install -m 644 "$HERE/homepage/index.html" "$DOC/index.html"
+    # Only this folder is writable for unifi-rrd, not the site.
+    install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$DOC/live"
+    set_setting PUBLIC_FILE "$DOC/live/now.json"
+    runuser -u "$USER_NAME" -- "$BIN" || echo "(the run reported a problem; see above)"
+    [ -s "$DOC/live/now.json" ] || die "the page is there, but its numbers were not written (see: $BIN --health)"
+    page=$(curl -skL --max-time 15 --resolve "$HOMEPAGE:443:127.0.0.1" --resolve "$HOMEPAGE:80:127.0.0.1" "http://$HOMEPAGE/" || true)
+    nums=$(curl -skL --max-time 15 --resolve "$HOMEPAGE:443:127.0.0.1" --resolve "$HOMEPAGE:80:127.0.0.1" "http://$HOMEPAGE/live/now.json" || true)
+    case $page in *live/now.json*) ;; *) die "Apache does not show the new page at $HOMEPAGE (is there an index.php in $DOC?)" ;; esac
+    case $nums in *'"servers"'*) ;; *) die "Apache shows the page but not $HOMEPAGE/live/now.json" ;; esac
+    echo "Done and checked: https://$HOMEPAGE/ (numbers renewed every 5 minutes)"
+    exit 0
+fi
 
 # --protect: the pages need a password, except from home (whose addresses
 # the collector reports; home-access.py turns them into Apache's rule).

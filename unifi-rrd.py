@@ -121,6 +121,10 @@ DATA_DIR = ""
 # /etc/cron.d/unifi-rrd); nothing is drawn if the file isn't there.
 FIREWALL_FILE = "/var/lib/unifi-rrd-firewall/blocked.json"
 
+# A small JSON file for a public web page (install.sh --homepage), with only
+# what public_status() puts in it; empty = none is written.
+PUBLIC_FILE = ""
+
 # Web server access logs to count requests per domain in: empty = found by
 # itself (Apache's enabled sites, or OpenBSD httpd's access log); "off"; or
 # "path[=domain] ..." (with =domain, every line in that file counts for it).
@@ -162,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.21"
+VERSION = "2.22"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -4587,6 +4591,78 @@ def overview_html(sections):
     return '<div class="cards">' + "".join(cards) + "</div>"
 
 
+# -------------------------------------------- numbers for a public page --
+
+def _cpu_day(path):
+    """CPU use in the last 24 hours, one whole percent an hour, oldest
+    first; None where nothing was measured."""
+    if not os.path.exists(path):
+        return []
+    end = int(time.time()) // 1800 * 1800
+    hours = [[] for _ in range(24)]
+    try:
+        out = rrdtool("fetch", path, "AVERAGE", "-r", 1800, "-s", end - 86400, "-e", end - 1)
+    except Fail as e:   # one unreadable file: no bars, but the rest of the page
+        log.warning("public page: %s", e)
+        return []
+    for line in out.splitlines():
+        t, sep, val = line.partition(":")
+        if sep and t.strip().isdigit():
+            v = num((val.split() or [""])[0])
+            i = (int(t) - (end - 86400) - 1) // 3600
+            if v is not None and v == v and 0 <= i < 24:
+                hours[i].append(v)
+    return [round(sum(h) / len(h)) if h else None for h in hours]
+
+
+def public_status(now=None):
+    """What anyone may see: each server's name, whether it is up, for how
+    long, and its CPU, memory and disk use, and today's electricity prices
+    (public anyway). Everything is picked by name, so nothing new gets out by
+    itself: no clients, traffic, power use, IKEA, addresses or versions."""
+    now = time.time() if now is None else now
+
+    def server(name, online, m, cpu_rrd):
+        used, total = m.get("mem") or (None, None)
+        disk = disk_summary(m.get("disks"))
+        out = {"name": str(name)[:40], "online": bool(online)}
+        if online:
+            out.update(uptime=int(m["uptime"]) if num(m.get("uptime")) is not None else None,
+                       cpu=round(m["cpu"]) if num(m.get("cpu")) is not None else None,
+                       mem=round(used / total * 100) if used and total else None,
+                       disk=round(disk[0]) if disk else None, cpu_day=_cpu_day(cpu_rrd))
+        return out
+
+    servers = []
+    sv = _load(_server_file("server-status.json"), {}) if SERVER_PAGE else {}
+    if sv:
+        servers.append(server(sv.get("host") or "server", True, sv, _server_file("server-cpu.rrd")))
+    hm = home_machine()
+    if hm:
+        servers.append(server(hm["title"], hm["online"], hm, _home_file("server-cpu.rrd")))
+    for _, folder, mid, m in polled_machines():
+        servers.append(server(m.get("title") or mid, m.get("online"), m, os.path.join(folder, f"m-{mid}-cpu.rrd")))
+    out = {"time": int(now), "servers": servers}
+    if ELECTRICITY_ZONE:
+        day = _el_day(now)
+        pts = _load(_el_raw(day), None)
+        if isinstance(pts, list) and pts:
+            hours = {}
+            for start, end, price in pts:
+                hours.setdefault((start - _el_midnight(day)) // 3600, []).append(price)
+            out["electricity"] = {"zone": ELECTRICITY_ZONE, "now": price_at(pts, now),
+                                  "hour": int((now - _el_midnight(day)) // 3600),
+                                  "hours": [round(sum(v) / len(v), 1) for _, v in sorted(hours.items())]}
+    return out
+
+
+def write_public():
+    try:
+        _save(PUBLIC_FILE, public_status())
+    except OSError as e:
+        raise Fail(f"cannot write {PUBLIC_FILE}: {e.strerror}")
+
+
 def write_pages(status):
     t = html.escape(TITLE)
     graphs = active_graphs()
@@ -4883,7 +4959,7 @@ CONFIG_KEYS = {
     "DIRIGERA_HUB": str, "DIRIGERA_TOKEN_FILE": str, "DIRIGERA_FINGERPRINT": str,
     "PROXMOX_HOST": str, "PROXMOX_TOKEN_FILE": str, "PROXMOX_FINGERPRINT": str,
     "ELECTRICITY_ZONE": str, "SITE_NAME": str,
-    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str, "WEB_LOGS": str, "FIREWALL_FILE": str,
+    "ROLE": str, "DATA_DIR": str, "PUSH_TO": str, "WEB_LOGS": str, "FIREWALL_FILE": str, "PUBLIC_FILE": str,
 }
 
 
@@ -4900,6 +4976,8 @@ def check_setting(key, val):
         return None if val in ROLES else "ROLE must be all, collector or display"
     if key == "DATA_DIR":
         return None if not val or (os.path.isabs(val) and "\n" not in val) else "DATA_DIR must be an absolute path"
+    if key == "PUBLIC_FILE":
+        return None if not val or re.fullmatch(r"/[^\n]+\.json", val) else "PUBLIC_FILE must be an absolute path ending in .json"
     if key == "PUSH_TO":
         if val and not PUSH_RE.match(val):
             return "PUSH_TO must be user@host or user@host:port, e.g. unifi-rrd-in@status.lindb.net"
@@ -5717,6 +5795,8 @@ def run(graphs_only, health):
             raise Fail(f"{len(errors)} graph(s) failed; first: {errors[0]}")
     step(health, "graphs", graphs_part)
     step(health, "pages", write_pages, status)
+    if PUBLIC_FILE:
+        step(health, "public numbers", write_public)
     health.save(prune=not graphs_only)
     for line in health.changes:   # cron mails this; only changes, not every 5 minutes
         print("unifi-rrd: " + line, file=sys.stderr)

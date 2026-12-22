@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lindb.net</title>
+<meta name="description" content="I run servers for fun in northern Sweden.">
+<meta name="theme-color" content="#14289c">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2314289c'/%3E%3Crect x='4' y='3' width='8' height='10' fill='%23ffd64a'/%3E%3C/svg%3E">
+<!-- The font is Spleen, OpenBSD's console font. Copyright (c) 2018-2024
+     Frederic Cambus. BSD 2-clause license: https://github.com/fcambus/spleen
+     Built from homepage/index.src.html by homepage/build.py. -->
+<style>
+@font-face { font-family: Spleen; src: url(data:font/woff2;base64,@FONT_TEXT@) format("woff2"); }
+@font-face { font-family: "Spleen Big"; src: url(data:font/woff2;base64,@FONT_BIG@) format("woff2"); }
+:root {
+  --console: #14289c;   /* the blue OpenBSD boots in */
+  --text: #f1f4ff;
+  --dim: #b3c0ff;
+  --cursor: #ffd64a;
+  --down: #ffb09c;
+}
+* { box-sizing: border-box; margin: 0; }
+html { background: var(--console); color: var(--text); -webkit-text-size-adjust: 100%; }
+body { font: 16px/24px Spleen, ui-monospace, Menlo, Consolas, monospace; max-width: 84ch;
+       margin: 0 auto; padding: 24px 0 48px; }
+a { color: var(--cursor); text-underline-offset: 4px; }
+a:hover, a:focus-visible { background: var(--cursor); color: var(--console); text-decoration: none; outline: 0; }
+.bar { display: flex; justify-content: space-between; color: var(--dim); }
+h1 { font: 400 64px/72px "Spleen Big", ui-monospace, monospace; margin: 72px 0 80px; }
+h1 span { display: block; }
+.cursor { display: inline-block; width: .5em; height: 1em; background: var(--cursor); vertical-align: -.17em;
+          animation: blink 1.2s steps(1) 6; }
+@keyframes blink { 50% { opacity: 0; } }
+section { margin-bottom: 64px; }
+h2 { font-size: 16px; font-weight: 400; display: inline-block; background: var(--text); color: var(--console);
+     padding: 0 1ch; margin-bottom: 24px; }
+.in { padding-left: 8ch; }
+p { max-width: 68ch; }
+.dim { color: var(--dim); }
+
+.host { display: grid; grid-template-columns: 9ch 13ch 9ch 9ch 9ch 1fr; }
+.host.down { color: var(--down); }
+.spark { white-space: pre; color: var(--dim); line-height: 24px; }
+.short { display: none; }
+#hosts-note { margin-top: 16px; }
+
+.price { font: 32px/32px "Spleen", monospace; white-space: pre; margin: 24px 0 0; width: 24ch; color: var(--dim); }
+.price i { font-style: normal; color: var(--text); }
+.price b { font-weight: 400; color: var(--cursor); }
+.axis { display: grid; grid-template-columns: repeat(4, 96px); color: var(--dim); }
+#el-text { margin-top: 24px; }
+
+dl { display: grid; gap: 24px; }
+dd { max-width: 68ch; }
+footer { margin-top: 72px; }
+
+@media (max-width: 700px) {
+  body { padding: 16px 16px 40px; }
+  .in { padding-left: 0; }
+  h1 { font-size: min(32px, 9.2vw); line-height: 1.25; margin: 56px 0 64px; }
+  section { margin-bottom: 56px; }
+  .host { grid-template-columns: 1fr auto; margin-bottom: 16px; }
+  .host .up { text-align: right; }
+  .host .use { display: none; }
+  .host .short { display: block; }
+  .host .spark { grid-column: 1; grid-row: 2; }
+  .host .short { grid-column: 2; grid-row: 2; text-align: right; }
+  .price { font-size: 24px; line-height: 24px; }
+  .axis { grid-template-columns: repeat(4, 72px); }
+}
+@media (prefers-reduced-motion: reduce) { .cursor { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar" aria-hidden="true"><span>lindb.net(7)</span><span>lindb.net(7)</span></div>
+  <h1><span>I run servers for fun</span><span>in northern Sweden.<i class="cursor" aria-hidden="true"></i></span></h1>
+</header>
+<main>
+<section>
+  <h2>Servers right now</h2>
+  <div class="in">
+    <div id="hosts"><p class="dim" id="wait">Loading the latest numbers.</p></div>
+    <p class="dim" id="hosts-note" hidden>The bars are processor use, hour by hour, over the last day.</p>
+    <noscript><p>Turn on JavaScript to see the live numbers.</p></noscript>
+  </div>
+</section>
+<section id="el" hidden>
+  <h2>What the electricity costs</h2>
+  <div class="in">
+    <div class="price" id="chart" role="img"></div>
+    <div class="axis" aria-hidden="true"><span>00</span><span>06</span><span>12</span><span>18</span></div>
+    <p id="el-text"></p>
+  </div>
+</section>
+<section>
+  <h2>Things I run and make</h2>
+  <dl class="in">
+    <div>
+      <dt><a href="https://github.com/lindb88/UniFi-RRDtool">UniFi-RRDtool</a></dt>
+      <dd>Graphs of a home network and its servers, drawn the old way with rrdtool. The numbers above come from it.</dd>
+    </div>
+    <div>
+      <dt><a href="https://garmin.lindb.net/">garmin.lindb.net</a></dt>
+      <dd>My training statistics: time, distance and steps, by week, month and year.</dd>
+    </div>
+    <div>
+      <dt><a href="https://ghostbot.lindb.net/">ghostbot.lindb.net</a></dt>
+      <dd>My bots. See how they are doing, request one, or appeal a ban.</dd>
+    </div>
+  </dl>
+</section>
+</main>
+<footer class="bar"><span>Debian and OpenBSD</span><span id="updated"></span></footer>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var BARS = " ▁▂▃▄▅▆▇█";
+  var isNum = function (x) { return typeof x === "number" && isFinite(x); };
+
+  function add(parent, tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    n.textContent = text;
+    parent.appendChild(n);
+    return n;
+  }
+  function up(s) {
+    if (!isNum(s)) return "up";
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    return "up " + (d ? d + "d " + h + "h" : h ? h + "h " + m + "m" : m + "m");
+  }
+  function pct(name, v) { return name + " " + (isNum(v) ? v + "%" : "?"); }
+
+  function hosts(list) {
+    var box = $("hosts");
+    box.textContent = "";
+    list.forEach(function (s) {
+      var row = add(box, "div", "host" + (s.online ? "" : " down"), "");
+      add(row, "span", "name", String(s.name));
+      if (!s.online) { add(row, "span", "up", "down"); return; }
+      add(row, "span", "up", up(s.uptime));
+      add(row, "span", "use", pct("cpu", s.cpu));
+      add(row, "span", "use", pct("mem", s.mem));
+      add(row, "span", "use", pct("disk", s.disk));
+      var day = (s.cpu_day || []).filter(isNum);
+      var top = Math.max.apply(null, day.concat([10]));   // a quiet server stays low
+      var bars = (s.cpu_day || []).map(function (v) {
+        return isNum(v) ? BARS[Math.max(1, Math.min(8, Math.round(v / top * 8)))] : " ";
+      }).join("");
+      add(row, "span", "spark", bars).setAttribute("aria-hidden", "true");
+      add(row, "span", "short", pct("cpu", s.cpu));
+    });
+    $("hosts-note").hidden = !list.length;
+  }
+
+  function price(el) {
+    var h = (el.hours || []).slice(0, 25), good = h.filter(isNum);
+    if (!good.length) return;
+    var ROWS = 4, top = Math.max.apply(null, good.concat([1])), chart = $("chart");
+    chart.textContent = "";
+    for (var r = ROWS - 1; r >= 0; r--) {
+      h.forEach(function (v, i) {
+        var n = isNum(v) ? Math.max(1, Math.round(v / top * ROWS * 8)) : 0;
+        add(chart, i === el.hour ? "b" : i > el.hour ? "i" : "span", "",
+            BARS[Math.max(0, Math.min(8, n - r * 8))]);
+      });
+      if (r) chart.appendChild(document.createTextNode("\n"));
+    }
+    var f = function (v) { return v.toFixed(1); };
+    var low = Math.min.apply(null, good), high = Math.max.apply(null, good);
+    var at = function (v) { return ("0" + h.indexOf(v)).slice(-2) + ":00"; };
+    var text = (isNum(el.now) ? f(el.now) + " öre/kWh right now. " : "") +
+      "Cheapest today at " + at(low) + " (" + f(low) + "), most expensive at " + at(high) + " (" + f(high) + "). Yellow is now. " +
+      "Spot price in " + el.zone + ", before tax and grid fees.";
+    $("el-text").textContent = text;
+    chart.setAttribute("aria-label", "Electricity price for each hour today");
+    $("el").hidden = false;
+  }
+
+  function load() {
+    fetch("live/now.json", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (d) {
+      hosts(d.servers || []);
+      if (d.electricity) price(d.electricity);
+      var t = new Date(d.time * 1000), old = Date.now() / 1000 - d.time > 1200;
+      var two = function (n) { return ("0" + n).slice(-2); };
+      $("updated").textContent = (old ? "last updated " + t.toLocaleDateString("sv-SE") + " " : "updated ") +
+        two(t.getHours()) + ":" + two(t.getMinutes());
+    }).catch(function () {
+      if ($("wait")) $("wait").textContent = "The live numbers didn't load. Reload the page to try again.";
+    });
+  }
+  load();
+  setInterval(function () { if (!document.hidden) load(); }, 300000);
+})();
+</script>
+</body>
+</html>

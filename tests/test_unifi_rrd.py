@@ -2488,6 +2488,45 @@ class HomeAccessTests(Base):
         self.assertEqual(conf, read(os.path.join(self.root, "apache-unifi-rrd-site.conf")))
 
 
+# ------------------------------------------------------- public page --
+
+class PublicPageTests(Base):
+    def test_only_the_chosen_facts_get_out(self):
+        self.m.SERVER_PAGE, self.m.ELECTRICITY_ZONE = 1, "SE1"
+        self.m._cpu_day = lambda path: [1, None, 3]
+        self.m._save(self.m._server_file("server-status.json"),
+                     {"host": "wraith", "uptime": 90000, "cpu": 1.4, "mem": [1, 4], "disks": {"/": [1, 2], "/secret": [1, 2]},
+                      "temps": {"x": 50}, "kernel": "SECRET"})
+        rep = dict(AGENT_REPORT)
+        m, _ = self.m.machine_from_report("vps2", rep, None)
+        m["error"] = "SECRET"
+        m["time"] = time.time()
+        self.m._save(self.m._server_file("machines.json"), {"order": ["vps2"], "machines": {"vps2": m}})
+        now = time.time()
+        day = self.m._el_day(now)
+        t0 = self.m._el_midnight(day)
+        os.makedirs(os.path.dirname(self.m._el_raw(day)), exist_ok=True)
+        self.m._save(self.m._el_raw(day), [[t0 + i * 900, t0 + (i + 1) * 900, i // 4] for i in range(96)])
+        self.m.PUBLIC_FILE = os.path.join(self.tmp, "now.json")
+        self.m.write_public()
+        text = read(self.m.PUBLIC_FILE)
+        self.assertNotIn("SECRET", text)
+        self.assertNotIn("secret", text)
+        d = json.loads(text)
+        self.assertEqual(set(d), {"time", "servers", "electricity"})
+        self.assertEqual(d["servers"][0], {"name": "wraith", "online": True, "uptime": 90000, "cpu": 1, "mem": 25,
+                                           "disk": 50, "cpu_day": [1, None, 3]})
+        self.assertEqual(len(d["servers"]), 2)
+        for s in d["servers"]:
+            self.assertLessEqual(set(s), {"name", "online", "uptime", "cpu", "mem", "disk", "cpu_day"})
+        self.assertEqual(d["electricity"]["hours"], [float(i) for i in range(24)])
+
+    def test_setting(self):
+        self.assertIsNone(self.m.check_setting("PUBLIC_FILE", "/var/www/x/live/now.json"))
+        self.assertIsNotNone(self.m.check_setting("PUBLIC_FILE", "now.json"))
+        self.assertIsNotNone(self.m.check_setting("PUBLIC_FILE", "/etc/passwd"))
+
+
 # ------------------------------------------------ graph definitions --
 
 RPN_OPS = set("""+ - * / % ADDNAN LT LE GT GE EQ NE IF UN ISINF MIN MAX MINNAN MAXNAN LIMIT DUP POP EXC
