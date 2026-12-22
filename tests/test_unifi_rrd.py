@@ -2427,6 +2427,25 @@ class HomeAccessTests(Base):
                   "ask() { REPLY=$2; }\n" % (self.root, t, t)) + block
         return subprocess.run(["sh", "-c", script], capture_output=True, text=True)
 
+    def test_hostile_machine_ids_from_the_collector_are_dropped(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        self.m.ROLE, self.m.DATA_DIR = "display", self.tmp
+        self.m.RRD_FILE = os.path.join(home, "router.rrd")
+        rec = {"title": "x", "online": False, "time": time.time()}
+        bad = ["../../x", '"><script>', "a/b", "ok\n", "", 7, None, ["x"]]
+        self.m._save(os.path.join(home, "machines.json"),
+                     {"order": bad + ["haunt"], "machines": {**{str(b): rec for b in bad}, "haunt": rec}})
+        self.assertEqual([i for _, _, i, _ in self.m.polled_machines()], ["haunt"])
+        self.m._save(os.path.join(home, "machines.json"), {"order": "haunt", "machines": []})
+        self.assertEqual(self.m.polled_machines(), [])
+
+    def test_wildcard_sites_count_as_one(self):
+        f = self.m.hosts_line_domain
+        self.assertEqual(f("v a1.lindb.net", {"lindb.net", ".lindb.net"}), "*.lindb.net")
+        self.assertEqual(f("v lindb.net", {"lindb.net", ".lindb.net"}), "lindb.net")
+        self.assertEqual(f("v evil.example", {"lindb.net", ".lindb.net"}), "other")
+
     def test_protect_changes_both_sites_and_can_run_again(self):
         r = self.protect()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

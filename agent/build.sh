@@ -10,9 +10,10 @@ export CGO_ENABLED=0
 
 # The OpenBSD agent's pledge/unveil support needs golang.org/x/sys. Fetch it
 # if go.mod doesn't list it yet (for example after unpacking a new version).
+# A fixed version, which Go checks against its public checksum database.
 if ! grep -q 'golang.org/x/sys' go.mod; then
 	echo "fetching golang.org/x/sys (needed for the OpenBSD agent)"
-	go get golang.org/x/sys@latest
+	go get golang.org/x/sys@v0.28.0
 fi
 ldflags="-s -w -X dashagent/internal/agent.Version=$version"
 

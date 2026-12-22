@@ -162,7 +162,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.19"
+VERSION = "2.20"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -1327,7 +1327,14 @@ def machine_groups():
     out = []
     for prefix, folder in groups:
         saved = _load(os.path.join(folder, "machines.json"), {})
-        out.append((prefix, folder, saved if isinstance(saved, dict) else {}))
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        # The collector's list comes over the network, and the ids end up in
+        # file names and in the pages: only ids that MACHINE allows too.
+        order = saved.get("order") if isinstance(saved.get("order"), list) else []
+        saved["order"] = [i for i in order if isinstance(i, str) and MACHINE_ID_RE.fullmatch(i)]
+        if not isinstance(saved.get("machines"), dict):
+            saved["machines"] = {}
+        out.append((prefix, folder, saved))
     return out
 
 
@@ -2095,9 +2102,11 @@ def hosts_line_domain(line, names):
     if len(parts) < 2:
         return "other"
     d = web_domain(parts[1])
-    if d in names or any(d.endswith(n) for n in names if n.startswith(".")):
+    if d in names:
         return d
-    return "other"
+    # A wildcard site counts as one: visitors choose the names under it, and
+    # each name would become a line in the graph for good.
+    return next(("*" + n for n in sorted(names) if n.startswith(".") and d.endswith(n)), "other")
 
 
 def web_logs():
