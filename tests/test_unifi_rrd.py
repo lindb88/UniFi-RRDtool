@@ -2516,6 +2516,22 @@ class PublicPageTests(Base):
         for s in d["servers"]:
             self.assertLessEqual(set(s), {"name", "online", "uptime", "cpu", "mem", "disk"})
 
+    def test_network_without_clients_ports_and_speed(self):
+        base = os.path.dirname(self.m.RRD_FILE)
+        now = time.time()
+        rec = {"t": now, "rx": 987654321, "tx": 5, "cpu": 6.2, "mem_used": 58, "mem_total": 100, "wired": 777,
+               "wireless": 777, "vpn": 777, "uptime": 90000, "poe": 4.94, "poe_budget": 48, "latency": 27.4, "loss": 0,
+               "internet_up": 100, "speed": [777, 777], "flows": {"total": 25, "high": 777}, "aps": ["SECRET"]}
+        self.m._save(os.path.join(base, "network-now.json"), rec)
+        self.m._save(os.path.join(base, "status.json"), {"devices": {"a": 2, "b": 3}, "ports_used": 777, "ports_total": 777})
+        self.m.usage_totals = lambda: {"today": [24.6e9, 0.5e9, False], "this_month": [187e9, 1e9, False]}
+        n = self.m.public_status()["network"]
+        self.assertEqual(n, {"up": True, "latency": 27, "loss": 0, "uptime": 90000, "gb_today": 25,
+                             "gb_month": 188, "poe": 4.9, "poe_budget": 48})
+        self.assertIsNone(self.m.public_network(now + 3600))
+        os.remove(os.path.join(base, "network-now.json"))
+        self.assertNotIn("network", self.m.public_status())
+
     def test_setting(self):
         self.assertIsNone(self.m.check_setting("PUBLIC_FILE", "/var/www/x/live/now.json"))
         self.assertIsNotNone(self.m.check_setting("PUBLIC_FILE", "now.json"))

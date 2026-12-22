@@ -166,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.23"
+VERSION = "2.24"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -4593,11 +4593,32 @@ def overview_html(sections):
 
 # -------------------------------------------- numbers for a public page --
 
+def public_network(now):
+    """The network's part of public_status(): None while the numbers are old.
+    Left out on purpose: clients, devices, ports, blocked flows and the
+    current speed. Data used is in whole GB, or the speed could be worked out
+    from its changes."""
+    base = os.path.dirname(RRD_FILE)
+    n = _load(os.path.join(base, "network-now.json"), None)
+    if not isinstance(n, dict) or not 0 <= now - (num(n.get("t")) or 0) <= 4 * STEP:
+        return None
+
+    def whole(v):
+        return round(v) if num(v) is not None else None
+    u = usage_totals()
+    return {"up": {100: True, 0: False}.get(n.get("internet_up")), "latency": whole(n.get("latency")),
+            "loss": num(n.get("loss")), "uptime": whole(n.get("uptime")),
+            "gb_today": round(sum(u["today"][:2]) / 1e9) if u else None,
+            "gb_month": round(sum(u["this_month"][:2]) / 1e9) if u else None,
+            "poe": round(n["poe"], 1) if num(n.get("poe")) is not None else None,
+            "poe_budget": whole(n.get("poe_budget"))}
+
+
 def public_status(now=None):
     """What anyone may see: how many servers there are ("server 1", ...),
-    whether each is up, for how long, and its CPU, memory and disk use.
-    Everything is picked by name, so nothing new gets out by itself: no host
-    names, clients, traffic, power use, IKEA, addresses or versions."""
+    whether each is up, for how long, and its CPU, memory and disk use, and
+    public_network(). Everything is picked by name, so nothing new gets out
+    by itself: no host names, clients, speeds, IKEA, addresses or versions."""
     now = time.time() if now is None else now
     sv = _load(_server_file("server-status.json"), {}) if SERVER_PAGE else {}
     hm = home_machine()
@@ -4614,7 +4635,14 @@ def public_status(now=None):
                        mem=round(used / total * 100) if used and total else None,
                        disk=round(disk[0]) if disk else None)
         servers.append(out)
-    return {"time": int(now), "servers": servers}
+    out = {"time": int(now), "servers": servers}
+    if _shows_network():
+        out["network"] = public_network(now)
+    return out
+
+
+def _shows_network():
+    return os.path.exists(os.path.join(os.path.dirname(RRD_FILE), "network-now.json"))
 
 
 def write_public():
