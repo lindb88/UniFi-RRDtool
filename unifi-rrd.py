@@ -166,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.22"
+VERSION = "2.23"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -4593,67 +4593,28 @@ def overview_html(sections):
 
 # -------------------------------------------- numbers for a public page --
 
-def _cpu_day(path):
-    """CPU use in the last 24 hours, one whole percent an hour, oldest
-    first; None where nothing was measured."""
-    if not os.path.exists(path):
-        return []
-    end = int(time.time()) // 1800 * 1800
-    hours = [[] for _ in range(24)]
-    try:
-        out = rrdtool("fetch", path, "AVERAGE", "-r", 1800, "-s", end - 86400, "-e", end - 1)
-    except Fail as e:   # one unreadable file: no bars, but the rest of the page
-        log.warning("public page: %s", e)
-        return []
-    for line in out.splitlines():
-        t, sep, val = line.partition(":")
-        if sep and t.strip().isdigit():
-            v = num((val.split() or [""])[0])
-            i = (int(t) - (end - 86400) - 1) // 3600
-            if v is not None and v == v and 0 <= i < 24:
-                hours[i].append(v)
-    return [round(sum(h) / len(h)) if h else None for h in hours]
-
-
 def public_status(now=None):
-    """What anyone may see: each server's name, whether it is up, for how
-    long, and its CPU, memory and disk use, and today's electricity prices
-    (public anyway). Everything is picked by name, so nothing new gets out by
-    itself: no clients, traffic, power use, IKEA, addresses or versions."""
+    """What anyone may see: how many servers there are ("server 1", ...),
+    whether each is up, for how long, and its CPU, memory and disk use.
+    Everything is picked by name, so nothing new gets out by itself: no host
+    names, clients, traffic, power use, IKEA, addresses or versions."""
     now = time.time() if now is None else now
-
-    def server(name, online, m, cpu_rrd):
-        used, total = m.get("mem") or (None, None)
-        disk = disk_summary(m.get("disks"))
-        out = {"name": str(name)[:40], "online": bool(online)}
+    sv = _load(_server_file("server-status.json"), {}) if SERVER_PAGE else {}
+    hm = home_machine()
+    found = ([(True, sv)] if sv else []) + ([(hm["online"], hm)] if hm else []) + [
+        (m.get("online"), m) for _, _, _, m in polled_machines()]
+    servers = []
+    for n, (online, m) in enumerate(found, 1):
+        out = {"name": f"server {n}", "online": bool(online)}
         if online:
+            used, total = m.get("mem") or (None, None)
+            disk = disk_summary(m.get("disks"))
             out.update(uptime=int(m["uptime"]) if num(m.get("uptime")) is not None else None,
                        cpu=round(m["cpu"]) if num(m.get("cpu")) is not None else None,
                        mem=round(used / total * 100) if used and total else None,
-                       disk=round(disk[0]) if disk else None, cpu_day=_cpu_day(cpu_rrd))
-        return out
-
-    servers = []
-    sv = _load(_server_file("server-status.json"), {}) if SERVER_PAGE else {}
-    if sv:
-        servers.append(server(sv.get("host") or "server", True, sv, _server_file("server-cpu.rrd")))
-    hm = home_machine()
-    if hm:
-        servers.append(server(hm["title"], hm["online"], hm, _home_file("server-cpu.rrd")))
-    for _, folder, mid, m in polled_machines():
-        servers.append(server(m.get("title") or mid, m.get("online"), m, os.path.join(folder, f"m-{mid}-cpu.rrd")))
-    out = {"time": int(now), "servers": servers}
-    if ELECTRICITY_ZONE:
-        day = _el_day(now)
-        pts = _load(_el_raw(day), None)
-        if isinstance(pts, list) and pts:
-            hours = {}
-            for start, end, price in pts:
-                hours.setdefault((start - _el_midnight(day)) // 3600, []).append(price)
-            out["electricity"] = {"zone": ELECTRICITY_ZONE, "now": price_at(pts, now),
-                                  "hour": int((now - _el_midnight(day)) // 3600),
-                                  "hours": [round(sum(v) / len(v), 1) for _, v in sorted(hours.items())]}
-    return out
+                       disk=round(disk[0]) if disk else None)
+        servers.append(out)
+    return {"time": int(now), "servers": servers}
 
 
 def write_public():

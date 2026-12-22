@@ -288,8 +288,8 @@ except from home. Then update the collector too, so that it reports home.
 puts `homepage/index.html` on another site of the same Apache (its old
 `index.html` is saved in `/var/backups/unifi-rrd`) and writes
 `live/now.json` there every 5 minutes. That file is public and holds only
-each server's name, whether it is up, uptime, CPU, memory and disk use, and
-today's electricity prices; `public_status()` picks them one by one. Remove
+"server 1", "server 2" and so on, whether each is up, its uptime and its
+CPU, memory and disk use; `public_status()` picks them one by one. Remove
 the `PUBLIC_FILE` line from the settings to stop. The page is one file with
 its font inside. Edit `homepage/index.src.html` and run `homepage/build.py`,
 or edit the installed `index.html`: updates don't touch it.

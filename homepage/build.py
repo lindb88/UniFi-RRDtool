@@ -25,7 +25,7 @@ def font(size, chars):
 
 with open(os.path.join(HERE, "index.src.html"), encoding="utf-8") as fh:
     page = fh.read()
-page = page.replace("@FONT_TEXT@", font("8x16", "U+20-7E,U+A0-FF,U+2019,U+2581-2588"))
+page = page.replace("@FONT_TEXT@", font("8x16", "U+20-7E,U+A0-FF,U+2019"))
 page = page.replace("@FONT_BIG@", font("32x64", "U+20-7E,U+C4,U+C5,U+D6,U+E4,U+E5,U+F6"))
 with open(os.path.join(HERE, "index.html"), "w", encoding="utf-8") as fh:
     fh.write(page)
