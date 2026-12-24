@@ -2488,6 +2488,45 @@ class HomeAccessTests(Base):
         self.assertEqual(conf, read(os.path.join(self.root, "apache-unifi-rrd-site.conf")))
 
 
+# ------------------------------------------------------ IKEA sensors --
+
+class IkeaSensorTests(Base):
+    def test_two_halves_are_one_sensor(self):
+        self.m.DIRIGERA_TOKEN_FILE = os.path.join(self.tmp, "token")
+        with open(self.m.DIRIGERA_TOKEN_FILE, "w") as fh:
+            fh.write("t")
+        generic = "TIMMERFLOTTE temp/hmd sensor"
+
+        def half(rel, n, **attrs):
+            return {"id": f"{rel}_{n}", "relationId": rel, "deviceType": "environmentSensor",
+                    "isReachable": True, "attributes": dict({"model": generic}, **attrs)}
+        temp = half("aa", 1, customName="Bedroom", currentTemperature=19.5, batteryPercentage=90)
+        temp["room"] = {"name": "Upstairs"}
+        hum = half("aa", 2, customName=generic, currentRH=41)
+        other = {"id": "bb_1", "deviceType": "environmentSensor", "isReachable": True,
+                 "attributes": {"customName": "Air", "currentTemperature": 21, "currentRH": 30, "currentPM25": 2}}
+        plug = {"id": "cc_1", "relationId": "cc", "deviceType": "outlet", "attributes": {"customName": "Lamp", "isOn": True}}
+        for order in ([hum, temp, other, plug], [plug, other, temp, hum]):
+            self.m._hub_request = lambda *a, **k: json.loads(json.dumps(order))
+            ik = self.m.collect_ikea()
+            rows = {d["name"]: d for d in ik["devices"]}
+            self.assertEqual(sorted(rows), ["Air", "Bedroom", "Lamp"])
+            self.assertEqual(rows["Bedroom"]["readings"], ["19.5 °C", "41 %"])
+            self.assertEqual((rows["Bedroom"]["room"], rows["Bedroom"]["battery"]), ("Upstairs", 90))
+            for i in ("aa_1", "aa_2"):
+                self.assertEqual(ik["names"][self.m._ikea_ds(i)], "Bedroom (Upstairs)")
+            self.assertEqual(ik["metrics"]["humidity"][self.m._ikea_ds("aa_2")], 41)
+            self.assertEqual((ik["plugs"], ik["plugs_on"]), (1, 1))
+        self.m.update_ikea_rrds(ik)
+        self.m._shows = lambda sec: sec == "ikea"
+        names = [g for g, _ in self.m.active_graphs()]
+        for g in ("ikea-temperature", "ikea-humidity"):
+            self.assertIn(g, names)
+            defs = self.m.graph_defs(g, "day")
+            self.assertEqual(check_graph(defs[1]), [])
+            self.assertTrue(any("Bedroom" in x for x in defs[1]))
+
+
 # ------------------------------------------------------- public page --
 
 class PublicPageTests(Base):

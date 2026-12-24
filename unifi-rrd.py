@@ -166,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.24"
+VERSION = "2.25"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -2545,6 +2545,22 @@ def _ikea_ds(device_id):
     return "d" + hashlib.sha1(str(device_id).encode()).hexdigest()[:12]
 
 
+def _sensor_groups(devices):
+    """{device id: the device whose name and room it goes by}. The hub lists
+    some sensors as several devices with the same relationId: TIMMERFLOTTE is
+    one for temperature and one for humidity, and only one of them has the
+    name and room chosen in the app. Prefer that one, then the temperature."""
+    groups = {}
+    for d in devices:
+        if isinstance(d, dict) and d.get("deviceType") == "environmentSensor":
+            groups.setdefault(d.get("relationId") or d.get("id"), []).append(d)
+
+    def rank(d):
+        a = d.get("attributes") or {}
+        return (not d.get("room"), num(a.get("currentTemperature")) is None, str(d.get("id")))
+    return {d.get("id"): min(g, key=rank) for g in groups.values() for d in g}
+
+
 def collect_ikea():
     """Read every device on the hub (GET only). Returns a dict with the
     device list for the page, the per-metric values and the on counts."""
@@ -2562,14 +2578,18 @@ def collect_ikea():
 
     out = {"devices": [], "metrics": {m[0]: {} for m in IKEA_METRICS}, "names": {},
            "lights": 0, "lights_on": 0, "plugs": 0, "plugs_on": 0}
+    main = _sensor_groups(devices)
+    rows = {}      # main device id -> its row, for sensors listed as several
     for d in devices:
         if not isinstance(d, dict) or d.get("deviceType") == "gateway":
             continue
         a = d.get("attributes") or {}
         dtype = str(d.get("deviceType") or d.get("type") or "")
         kind = IKEA_KINDS.get(dtype, dtype or "device")
-        name = str(a.get("customName") or a.get("model") or kind)
-        room = str((d.get("room") or {}).get("name") or "")
+        named = main.get(d.get("id"), d)
+        na = named.get("attributes") or {}
+        name = str(na.get("customName") or na.get("model") or kind)
+        room = str((named.get("room") or {}).get("name") or "")
         reachable = d.get("isReachable", True) is not False
         ds = _ikea_ds(d.get("id"))
         out["names"][ds] = f"{name} ({room})" if room else name
@@ -2593,11 +2613,17 @@ def collect_ikea():
             readings.append(f"{prefix}{val:g} {unit}".strip())
         if kind == "light" and is_on and num(a.get("lightLevel")) is not None:
             readings.append(f"{num(a.get('lightLevel')):g}% bright")
-        out["devices"].append({
-            "name": name, "room": room, "kind": kind, "reachable": reachable,
-            "on": is_on, "readings": readings,
-            "battery": num(a.get("batteryPercentage")),
-        })
+        row = {"name": name, "room": room, "kind": kind, "reachable": reachable,
+               "on": is_on, "readings": readings, "battery": num(a.get("batteryPercentage"))}
+        same = rows.get(named.get("id")) if d.get("id") in main else None
+        if same:       # another half of the same sensor: one row
+            same["readings"] = readings + same["readings"] if d is named else same["readings"] + readings
+            same["reachable"] = same["reachable"] and reachable
+            same["battery"] = row["battery"] if same["battery"] is None else same["battery"]
+            continue
+        if d.get("id") in main:
+            rows[named.get("id")] = row
+        out["devices"].append(row)
     out["devices"].sort(key=lambda x: (x["room"].lower(), x["name"].lower()))
     return out
 

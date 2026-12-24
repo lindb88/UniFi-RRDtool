@@ -707,7 +707,9 @@ What you get, for the devices you have:
 - **IKEA power**: watts per energy-measuring plug (such as INSPELNING),
   stacked, with a total line and the kWh used over the period
 - **Temperature**, **Humidity**, **PM2.5**, **CO2** and **VOC index**: one
-  line per sensor (TIMMERFLOTTE, VINDSTYRKA, ALPSTUGA and similar)
+  line per sensor (TIMMERFLOTTE, VINDSTYRKA, ALPSTUGA and similar). The hub
+  lists TIMMERFLOTTE as two devices, one per reading; they are shown as one,
+  with the name and room chosen in the app
 
 Graphs only appear once there is data for them. The hub's API is not an
 official IKEA API (it was worked out by the community), so a hub firmware
