@@ -166,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.26"
+VERSION = "2.27"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -481,7 +481,7 @@ def collect(key):
                 if counter is not None or rate is not None:
                     mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-6:] or "000000"
                     v["aps"][f"ap{mac}"] = (counter, source, rate)
-                    v["ap_names"][f"ap{mac}"] = str(dev.get("name") or dev.get("model") or "AP " + mac)
+                    v["ap_names"][f"ap{mac}"] = tidy(dev.get("name")) or str(dev.get("model") or "AP " + mac)
             # Status box: devices by kind, and ports in use (link up) or free.
             kind = DEVICE_KINDS.get(str(dev.get("type", "")), "other")
             v["devices"][kind] = v["devices"].get(kind, 0) + 1
@@ -498,7 +498,7 @@ def collect(key):
                 idx = p.get("port_idx")
                 if w is None or not isinstance(idx, int) or isinstance(idx, bool):
                     continue
-                poe_ports.append((idx, w, str(p.get("name") or "")))
+                poe_ports.append((idx, w, tidy(p.get("name"))))
             if poe_ports and dev.get("type") != "uap":
                 v["switches"] += 1
                 v["poe"] = (v["poe"] or 0) + sum(w for _, w, _ in poe_ports)
@@ -506,7 +506,7 @@ def collect(key):
                 if budget:
                     v["poe_budget"] = (v["poe_budget"] or 0) + budget
                 mac = re.sub(r"[^0-9a-f]", "", str(dev.get("mac", "")).lower())[-4:] or "0000"
-                sw_name = str(dev.get("name") or dev.get("model") or "Switch")
+                sw_name = tidy(dev.get("name")) or str(dev.get("model") or "Switch")
                 for idx, w, pname in poe_ports:
                     ds = f"p{mac}_{idx}"
                     v["poe_ports"][ds] = w
@@ -2599,8 +2599,8 @@ def collect_ikea():
         ma = main.get("attributes") or {}
         dtype = str(main.get("deviceType") or main.get("type") or "")
         kind = IKEA_KINDS.get(dtype, dtype or "device")
-        name = str(ma.get("customName") or ma.get("model") or kind)
-        room = str((main.get("room") or {}).get("name") or "")
+        name = tidy(ma.get("customName")) or str(ma.get("model") or kind)
+        room = tidy((main.get("room") or {}).get("name"))
         reachable = d.get("isReachable", True) is not False
         ds = _ikea_ds(d.get("id"))
         out["names"][ds] = f"{name} ({room})" if room else name
@@ -3875,6 +3875,12 @@ def create_rrd():
         f"DS:vpn:GAUGE:{HEARTBEAT}:0:U",
     ]
     rrdtool("create", RRD_FILE, "--step", STEP, "--no-overwrite", *ds, *_rras())
+
+
+def tidy(name):
+    """A name typed in an app, without spaces at the ends or doubled ones;
+    "" if there is nothing left (so that `or` picks the model instead)."""
+    return " ".join(str(name).split()) if name is not None else ""
 
 
 def legend(text, width=24):

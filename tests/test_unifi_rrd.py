@@ -2515,6 +2515,10 @@ class IkeaSensorTests(Base):
                 self.assertEqual(ik["metrics"]["power"], {self.m._ikea_ds("g_2"): 42.5})
                 self.assertEqual(ik["names"][self.m._ikea_ds("g_2")], "Server rack (Office)")
 
+    def test_tidy(self):
+        self.assertEqual([self.m.tidy(x) for x in ("Sovrum ", " a  b\t", "   ", None, 7, "Kök")],
+                         ["Sovrum", "a b", "", "", "7", "Kök"])
+
     def test_two_halves_are_one_sensor(self):
         self.m.DIRIGERA_TOKEN_FILE = os.path.join(self.tmp, "token")
         with open(self.m.DIRIGERA_TOKEN_FILE, "w") as fh:
@@ -2524,8 +2528,8 @@ class IkeaSensorTests(Base):
         def half(rel, n, **attrs):
             return {"id": f"{rel}_{n}", "relationId": rel, "deviceType": "environmentSensor",
                     "isReachable": True, "attributes": dict({"model": generic}, **attrs)}
-        temp = half("aa", 1, customName="Bedroom", currentTemperature=19.5, batteryPercentage=90)
-        temp["room"] = {"name": "Upstairs"}
+        temp = half("aa", 1, customName=" Bedroom ", currentTemperature=19.5, batteryPercentage=90)
+        temp["room"] = {"name": "Upstairs "}   # as typed on a phone
         hum = half("aa", 2, customName=generic, currentRH=41)
         other = {"id": "bb_1", "deviceType": "environmentSensor", "isReachable": True,
                  "attributes": {"customName": "Air", "currentTemperature": 21, "currentRH": 30, "currentPM25": 2}}
