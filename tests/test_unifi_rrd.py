@@ -2491,6 +2491,30 @@ class HomeAccessTests(Base):
 # ------------------------------------------------------ IKEA sensors --
 
 class IkeaSensorTests(Base):
+    def test_plug_and_its_meter_are_one_plug(self):
+        self.m.DIRIGERA_TOKEN_FILE = os.path.join(self.tmp, "token")
+        with open(self.m.DIRIGERA_TOKEN_FILE, "w") as fh:
+            fh.write("t")
+
+        def dev(i, rel, dtype, room=None, **attrs):
+            return {"id": i, "relationId": rel, "deviceType": dtype, "type": "outlet", "isReachable": True,
+                    "attributes": attrs, **({"room": {"name": room}} if room else {})}
+        for meter in ("electricalSensor", "outlet"):   # both seen from hubs
+            plug = dev("g_1", "g", "outlet", "Office", customName="Server rack", isOn=True, model="GRILLPLATS Plug")
+            watt = dev("g_2", "g", meter, model="GRILLPLATS Plug", currentActivePower=42.5)
+            two = [dev("t_1", "t", "outlet", "Hall", customName="Left", isOn=True),
+                   dev("t_2", "t", "outlet", "Hall", customName="Right", isOn=False)]
+            for order in ([plug, watt] + two, two + [watt, plug]):
+                self.m._hub_request = lambda *a, **k: json.loads(json.dumps(order))
+                ik = self.m.collect_ikea()
+                rows = {d["name"]: d for d in ik["devices"]}
+                self.assertEqual(len(ik["devices"]), 3)
+                self.assertEqual(rows["Server rack"], {"name": "Server rack", "room": "Office", "kind": "plug", "on": True,
+                                                       "reachable": True, "readings": ["42.5 W"], "battery": None})
+                self.assertEqual((ik["plugs"], ik["plugs_on"]), (3, 2))
+                self.assertEqual(ik["metrics"]["power"], {self.m._ikea_ds("g_2"): 42.5})
+                self.assertEqual(ik["names"][self.m._ikea_ds("g_2")], "Server rack (Office)")
+
     def test_two_halves_are_one_sensor(self):
         self.m.DIRIGERA_TOKEN_FILE = os.path.join(self.tmp, "token")
         with open(self.m.DIRIGERA_TOKEN_FILE, "w") as fh:

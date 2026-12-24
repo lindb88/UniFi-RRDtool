@@ -166,7 +166,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.25"
+VERSION = "2.26"
 STEP = 300              # seconds between cron runs
 HEARTBEAT = 2 * STEP    # a missed run leaves no gap; two missed runs do
 TIMEOUT = 15
@@ -2390,7 +2390,7 @@ IKEA_KINDS = {"light": "light", "outlet": "plug", "environmentSensor": "sensor",
               "blinds": "blind", "airPurifier": "air purifier", "speaker": "speaker",
               "lightController": "remote", "blindsController": "remote",
               "soundController": "remote", "shortcutController": "button",
-              "waterSensor": "leak sensor"}
+              "waterSensor": "leak sensor", "electricalSensor": "power meter"}
 
 
 def _ikea_dir():
@@ -2545,20 +2545,31 @@ def _ikea_ds(device_id):
     return "d" + hashlib.sha1(str(device_id).encode()).hexdigest()[:12]
 
 
-def _sensor_groups(devices):
-    """{device id: the device whose name and room it goes by}. The hub lists
-    some sensors as several devices with the same relationId: TIMMERFLOTTE is
-    one for temperature and one for humidity, and only one of them has the
-    name and room chosen in the app. Prefer that one, then the temperature."""
+def _ikea_mains(devices):
+    """{device id: the device it is a part of}. The hub lists many products
+    as several devices with the same relationId: GRILLPLATS is a plug and a
+    power meter, TIMMERFLOTTE a temperature and a humidity sensor, and only
+    one of the parts has the name and room chosen in the app. The main part
+    is the one that switches on and off, else the one with a room, else the
+    one with the temperature. Two parts that both switch stay two devices."""
     groups = {}
     for d in devices:
-        if isinstance(d, dict) and d.get("deviceType") == "environmentSensor":
-            groups.setdefault(d.get("relationId") or d.get("id"), []).append(d)
+        if isinstance(d, dict) and d.get("id") is not None and d.get("deviceType") != "gateway":
+            groups.setdefault(d.get("relationId") or d["id"], []).append(d)
+
+    def switches(d):
+        return (d.get("deviceType") in ("outlet", "light")
+                and isinstance((d.get("attributes") or {}).get("isOn"), bool))
 
     def rank(d):
         a = d.get("attributes") or {}
-        return (not d.get("room"), num(a.get("currentTemperature")) is None, str(d.get("id")))
-    return {d.get("id"): min(g, key=rank) for g in groups.values() for d in g}
+        return (not switches(d), not d.get("room"), num(a.get("currentTemperature")) is None, str(d["id"]))
+    out = {}
+    for g in groups.values():
+        first = min(g, key=rank)
+        for d in g:
+            out[d["id"]] = d if switches(d) else first
+    return out
 
 
 def collect_ikea():
@@ -2578,24 +2589,26 @@ def collect_ikea():
 
     out = {"devices": [], "metrics": {m[0]: {} for m in IKEA_METRICS}, "names": {},
            "lights": 0, "lights_on": 0, "plugs": 0, "plugs_on": 0}
-    main = _sensor_groups(devices)
-    rows = {}      # main device id -> its row, for sensors listed as several
+    mains = _ikea_mains(devices)
+    rows = {}      # main part's id -> the product's row
     for d in devices:
         if not isinstance(d, dict) or d.get("deviceType") == "gateway":
             continue
         a = d.get("attributes") or {}
-        dtype = str(d.get("deviceType") or d.get("type") or "")
+        main = mains.get(d.get("id"), d)      # d itself, or the device it is a part of
+        ma = main.get("attributes") or {}
+        dtype = str(main.get("deviceType") or main.get("type") or "")
         kind = IKEA_KINDS.get(dtype, dtype or "device")
-        named = main.get(d.get("id"), d)
-        na = named.get("attributes") or {}
-        name = str(na.get("customName") or na.get("model") or kind)
-        room = str((named.get("room") or {}).get("name") or "")
+        name = str(ma.get("customName") or ma.get("model") or kind)
+        room = str((main.get("room") or {}).get("name") or "")
         reachable = d.get("isReachable", True) is not False
         ds = _ikea_ds(d.get("id"))
         out["names"][ds] = f"{name} ({room})" if room else name
 
-        is_on = a.get("isOn") if isinstance(a.get("isOn"), bool) else None
-        if kind == "light":
+        is_on = ma.get("isOn") if isinstance(ma.get("isOn"), bool) else None
+        if d is not main:
+            pass               # counted with its main part
+        elif kind == "light":
             out["lights"] += 1
             out["lights_on"] += 1 if (is_on and reachable) else 0
         elif kind == "plug":
@@ -2615,14 +2628,14 @@ def collect_ikea():
             readings.append(f"{num(a.get('lightLevel')):g}% bright")
         row = {"name": name, "room": room, "kind": kind, "reachable": reachable,
                "on": is_on, "readings": readings, "battery": num(a.get("batteryPercentage"))}
-        same = rows.get(named.get("id")) if d.get("id") in main else None
-        if same:       # another half of the same sensor: one row
-            same["readings"] = readings + same["readings"] if d is named else same["readings"] + readings
+        same = rows.get(main.get("id"))
+        if same:               # another part of the same product: one row
+            same["readings"] = readings + same["readings"] if d is main else same["readings"] + readings
             same["reachable"] = same["reachable"] and reachable
             same["battery"] = row["battery"] if same["battery"] is None else same["battery"]
             continue
-        if d.get("id") in main:
-            rows[named.get("id")] = row
+        if main.get("id") is not None:
+            rows[main["id"]] = row
         out["devices"].append(row)
     out["devices"].sort(key=lambda x: (x["room"].lower(), x["name"].lower()))
     return out
