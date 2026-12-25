@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home</title>
+<style>
+:root { color-scheme: light; }
+body { font: 15px/1.4 system-ui, sans-serif; margin: 0; background: #F3F4F6; color: #111827; }
+header { background: #111827; color: #F9FAFB; padding: 14px 20px; display: flex;
+         flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+nav { display: flex; flex-wrap: wrap; gap: 4px; }
+nav a { color: #D1D5DB; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
+nav a:hover { background: #374151; color: #fff; }
+nav a.on { background: #2563EB; color: #fff; }
+nav.site { padding-right: 16px; margin-right: 4px; border-right: 1px solid #374151; }
+nav.site a.on { background: #F9FAFB; color: #111827; }
+nav.site:last-child { border-right: 0; }
+@media (max-width: 600px) {
+  header { padding: 12px 14px; }
+  nav a { padding: 6px 10px; }
+  nav.site { border-right: 0; padding-right: 0; margin-right: 0; }
+  main { padding: 12px 10px; }
+}
+main { max-width: 920px; margin: 0 auto; padding: 16px; }
+section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
+          box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+section h2 { font-size: 15px; margin: 2px 4px 8px; font-weight: 600; }
+img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24px; }
+.status { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.status div { display: flex; flex-direction: column; padding: 4px 8px; }
+.status b { font-size: 26px; font-weight: 600; }
+.status span { font-weight: 600; }
+.status small { color: #6B7280; font-size: 12px; }
+@media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr) !important; } }
+.tw { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #E5E7EB; white-space: nowrap; }
+th { color: #6B7280; font-weight: 600; font-size: 12px; }
+h2 small { color: #6B7280; font-weight: 400; font-size: 12px; }
+td.c4 { white-space: normal; }
+.nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
+@media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
+.note { color: #6B7280; font-size: 12px; margin: 8px 4px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.card { display: block; background: #fff; border-radius: 10px; padding: 14px 16px 10px;
+        box-shadow: 0 1px 2px rgba(0,0,0,.06); color: inherit; text-decoration: none; }
+.card:hover { box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.card h2 { font-size: 17px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+.card h2 span { margin-left: auto; color: #9CA3AF; font-size: 22px; font-weight: 400; }
+.card table { font-size: 14px; }
+.card th { color: #6B7280; font-weight: 500; font-size: 13px; padding: 5px 12px 5px 0;
+           white-space: nowrap; vertical-align: top; }
+.card td { padding: 5px 0; white-space: normal; border-bottom: 1px solid #F3F4F6; }
+.card th { border-bottom: 1px solid #F3F4F6; }
+.card small { color: #6B7280; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.dot.ok { background: #16A34A; } .dot.bad { background: #DC2626; }
+h2.machine { font-size: 20px; margin: 28px 4px 12px; scroll-margin-top: 12px; }
+.jump { margin: 0 4px 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.jump a { background: #fff; color: #111827; text-decoration: none; padding: 4px 10px;
+          border-radius: 999px; font-size: 13px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+h2.machine:first-child { margin-top: 4px; }
+h2.machine small { color: #6B7280; font-weight: 400; font-size: 13px; }
+.on { color: #16A34A; font-weight: 600; }
+.bad { color: #DC2626; font-weight: 600; }
+</style>
+</head>
+<body>
+<header><h1>Home</h1><nav class="site"><a href="index.html" class=on>Overview</a><a href="network.html">Network</a><a href="server.html">Servers</a><a href="proxmox.html">Proxmox</a><a href="electricity.html">Electricity</a><a href="ikea.html">IKEA</a></nav></header>
+<p style="margin:0;padding:10px 20px;background:#FEF3C7;color:#78350F">This is a demo with made-up numbers: an invented home and servers. <a style="color:inherit" href="https://github.com/lindb88/UniFi-RRDtool">UniFi-RRDtool on GitHub</a></p>
+<main>
+<div class="cards"><a class="card" href="network.html"><h2>Network<i class="dot ok"></i><span>&rsaquo;</span></h2><table><tr><th>Internet</th><td>Up · 7 ms</td></tr><tr><th>Speed now</th><td>&darr; 938.6 kbit/s &nbsp; &uarr; 290.0 kbit/s</td></tr><tr><th>Data used</th><td>19.7 GB today · 1.73 TB in December</td></tr><tr><th>Clients</th><td>20 <small>(10 wired, 10 wireless, 0 VPN)</small></td></tr><tr><th>Gateway</th><td>CPU 8% · memory 58% · up 37d 1h 0m</td></tr><tr><th>Devices</th><td>6 · ports 17 of 29 in use</td></tr><tr><th>PoE</th><td>19.8 W of 95 W</td></tr><tr><th>Blocked</th><td>12 flows in 5 min</td></tr></table></a><a class="card" href="server.html"><h2>Servers<span>&rsaquo;</span></h2><table><tr><th><i class="dot ok"></i>atlas</th><td>up 12d 23h 17m · CPU 10% · mem 34% · disk 54% · 45°C</td></tr><tr><th><i class="dot ok"></i>beacon</th><td>up 70d 8h 38m · CPU 5% · mem 31% · disk 30%</td></tr><tr><th><i class="dot ok"></i>cedar</th><td>up 55d 6h 57m · CPU 5% · mem 36% · disk 38%</td></tr></table></a><a class="card" href="proxmox.html"><h2>Proxmox<span>&rsaquo;</span></h2><table><tr><th><i class="dot ok"></i>hub</th><td>up 10d 15h 31m · CPU 11% · mem 56%</td></tr><tr><th>Running</th><td>3 of 4 VMs</td></tr></table></a><a class="card" href="electricity.html"><h2>Electricity SE3<span>&rsaquo;</span></h2><table><tr><th>Now</th><td>18.6 öre/kWh</td></tr><tr><th>Today</th><td>avg 27.2 · 16.7–49.9</td></tr><tr><th>Tomorrow</th><td>avg 27.3 · 16.8–50.3</td></tr></table></a><a class="card" href="ikea.html"><h2>IKEA<span>&rsaquo;</span></h2><table><tr><th>Lights on</th><td>0 of 3</td></tr><tr><th>Plugs on</th><td>3 of 3</td></tr><tr><th>Power now</th><td>147.2 W</td></tr><tr><th>Living room</th><td>21.25 °C · 31 % · PM2.5 4 µg/m³ · CO2 623 ppm</td></tr><tr><th>Bedroom</th><td>19.63 °C · 33 %</td></tr></table></a></div>
+</main>
+<footer>Drawn 2026-12-25 13:05</footer>
+</body>
+</html>

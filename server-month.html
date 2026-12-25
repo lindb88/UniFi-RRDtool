@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home Servers: Month</title>
+<style>
+:root { color-scheme: light; }
+body { font: 15px/1.4 system-ui, sans-serif; margin: 0; background: #F3F4F6; color: #111827; }
+header { background: #111827; color: #F9FAFB; padding: 14px 20px; display: flex;
+         flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+nav { display: flex; flex-wrap: wrap; gap: 4px; }
+nav a { color: #D1D5DB; text-decoration: none; padding: 6px 12px; border-radius: 6px; }
+nav a:hover { background: #374151; color: #fff; }
+nav a.on { background: #2563EB; color: #fff; }
+nav.site { padding-right: 16px; margin-right: 4px; border-right: 1px solid #374151; }
+nav.site a.on { background: #F9FAFB; color: #111827; }
+nav.site:last-child { border-right: 0; }
+@media (max-width: 600px) {
+  header { padding: 12px 14px; }
+  nav a { padding: 6px 10px; }
+  nav.site { border-right: 0; padding-right: 0; margin-right: 0; }
+  main { padding: 12px 10px; }
+}
+main { max-width: 920px; margin: 0 auto; padding: 16px; }
+section { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 16px;
+          box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+section h2 { font-size: 15px; margin: 2px 4px 8px; font-weight: 600; }
+img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+footer { color: #6B7280; font-size: 13px; text-align: center; padding: 0 16px 24px; }
+.status { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.status div { display: flex; flex-direction: column; padding: 4px 8px; }
+.status b { font-size: 26px; font-weight: 600; }
+.status span { font-weight: 600; }
+.status small { color: #6B7280; font-size: 12px; }
+@media (max-width: 600px) { .status { grid-template-columns: repeat(2, 1fr) !important; } }
+.tw { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #E5E7EB; white-space: nowrap; }
+th { color: #6B7280; font-weight: 600; font-size: 12px; }
+h2 small { color: #6B7280; font-weight: 400; font-size: 12px; }
+td.c4 { white-space: normal; }
+.nw { white-space: nowrap; margin-right: 8px; display: inline-block; }
+@media (max-width: 600px) { .c2 { display: none; } th, td { padding: 6px 4px; } }
+.note { color: #6B7280; font-size: 12px; margin: 8px 4px 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.card { display: block; background: #fff; border-radius: 10px; padding: 14px 16px 10px;
+        box-shadow: 0 1px 2px rgba(0,0,0,.06); color: inherit; text-decoration: none; }
+.card:hover { box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+.card h2 { font-size: 17px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+.card h2 span { margin-left: auto; color: #9CA3AF; font-size: 22px; font-weight: 400; }
+.card table { font-size: 14px; }
+.card th { color: #6B7280; font-weight: 500; font-size: 13px; padding: 5px 12px 5px 0;
+           white-space: nowrap; vertical-align: top; }
+.card td { padding: 5px 0; white-space: normal; border-bottom: 1px solid #F3F4F6; }
+.card th { border-bottom: 1px solid #F3F4F6; }
+.card small { color: #6B7280; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+.dot.ok { background: #16A34A; } .dot.bad { background: #DC2626; }
+h2.machine { font-size: 20px; margin: 28px 4px 12px; scroll-margin-top: 12px; }
+.jump { margin: 0 4px 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.jump a { background: #fff; color: #111827; text-decoration: none; padding: 4px 10px;
+          border-radius: 999px; font-size: 13px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+h2.machine:first-child { margin-top: 4px; }
+h2.machine small { color: #6B7280; font-weight: 400; font-size: 13px; }
+.on { color: #16A34A; font-weight: 600; }
+.bad { color: #DC2626; font-weight: 600; }
+</style>
+</head>
+<body>
+<header><h1>Home</h1><nav class="site"><a href="index.html">Overview</a><a href="network.html">Network</a><a href="server.html" class=on>Servers</a><a href="proxmox.html">Proxmox</a><a href="electricity.html">Electricity</a><a href="ikea.html">IKEA</a></nav><nav><a href="server.html">Day</a><a href="server-month.html" class=on>Month</a><a href="server-quarter.html">Quarter</a><a href="server-year.html">Year</a></nav></header>
+<p style="margin:0;padding:10px 20px;background:#FEF3C7;color:#78350F">This is a demo with made-up numbers: an invented home and servers. <a style="color:inherit" href="https://github.com/lindb88/UniFi-RRDtool">UniFi-RRDtool on GitHub</a></p>
+<main>
+
+<p class="jump"><a href="#this">atlas</a> <a href="#m-m-beacon">beacon</a> <a href="#m-m-cedar">cedar</a></p>
+<section><h2>Uptime, all servers</h2><img src="servers-uptime-month.png?v=1798200680" alt="Uptime, all servers, last month"></section>
+<section><h2>Network traffic, all servers</h2><img src="servers-net-month.png?v=1798200680" alt="Network traffic, all servers, last month"></section>
+<section><h2>Web requests, all sites</h2><img src="servers-web-month.png?v=1798200680" alt="Web requests, all sites, last month"></section>
+<section><h2>Blocked packets, all servers</h2><img src="servers-firewall-month.png?v=1798200680" alt="Blocked packets, all servers, last month"></section>
+<h2 class="machine" id="this">atlas</h2>
+<section class="status" style="grid-template-columns: repeat(5, 1fr)"><div><b>12d 23h 17m</b><span>Uptime</span><small>longest 120d 0h 0m</small></div><div><b>10%</b><span>CPU</span><small>in use</small></div><div><b>34%</b><span>Memory</span><small>2.7 of 8.0 GB</small></div><div><b>54%</b><span>Disk</span><small>177 of 330 GB used</small></div><div><b>45°C</b><span>Hottest</span><small>CPU</small></div></section>
+<section><h2>Uptime</h2><img src="server-uptime-month.png?v=1798200680" alt="Uptime, last month"></section>
+<section><h2>CPU</h2><img src="server-cpu-month.png?v=1798200680" alt="CPU, last month"></section>
+<section><h2>Memory</h2><img src="server-mem-month.png?v=1798200680" alt="Memory, last month"></section>
+<section><h2>Disk space</h2><img src="server-disk-month.png?v=1798200680" alt="Disk space, last month"></section>
+<section><h2>Network traffic</h2><img src="server-net-month.png?v=1798200680" alt="Network traffic, last month"></section>
+<section><h2>Temperature</h2><img src="server-temp-month.png?v=1798200680" alt="Temperature, last month"></section>
+<h2 class="machine" id="m-pve-hub">hub (Proxmox)</h2><section class="status" style="grid-template-columns: repeat(4, 1fr)"><div><b>10d 15h 31m</b><span>Uptime</span><small></small></div><div><b>11%</b><span>CPU</span><small></small></div><div><b>56%</b><span>Memory</span><small>19.2 of 34.0 GB</small></div><div><b>21%</b><span>Disk</span><small>21 of 98 GB used</small></div></section>
+<section><h2>Host CPU</h2><img src="pve-node-cpu-month.png?v=1798200680" alt="Host CPU, last month"></section>
+<section><h2>Host memory</h2><img src="pve-node-mem-month.png?v=1798200680" alt="Host memory, last month"></section>
+<section><h2>Host network</h2><img src="pve-node-net-month.png?v=1798200680" alt="Host network, last month"></section>
+<h2 class="machine" id="m-m-beacon">beacon <small>beacon · OpenBSD 7.8</small></h2><section class="status" style="grid-template-columns: repeat(4, 1fr)"><div><b>70d 8h 38m</b><span>Uptime</span><small>longest 74d 23h 38m</small></div><div><b>5%</b><span>CPU</span><small>load 0.17</small></div><div><b>31%</b><span>Memory</span><small>0.6 of 2.0 GB</small></div><div><b>30%</b><span>Disk</span><small>12 of 39 GB used</small></div></section><p class="note machine-extra">Services: all 2 running</p>
+<section><h2>Uptime</h2><img src="m-beacon-uptime-month.png?v=1798200680" alt="Uptime, last month"></section>
+<section><h2>CPU</h2><img src="m-beacon-cpu-month.png?v=1798200680" alt="CPU, last month"></section>
+<section><h2>Memory</h2><img src="m-beacon-mem-month.png?v=1798200680" alt="Memory, last month"></section>
+<section><h2>Disk space</h2><img src="m-beacon-disk-month.png?v=1798200680" alt="Disk space, last month"></section>
+<section><h2>Network traffic</h2><img src="m-beacon-net-month.png?v=1798200680" alt="Network traffic, last month"></section>
+<h2 class="machine" id="m-m-cedar">cedar <small>cedar · Debian 13</small></h2><section class="status" style="grid-template-columns: repeat(4, 1fr)"><div><b>55d 6h 57m</b><span>Uptime</span><small>longest 159d 23h 57m</small></div><div><b>5%</b><span>CPU</span><small>load 0.13</small></div><div><b>36%</b><span>Memory</span><small>1.4 of 4.0 GB</small></div><div><b>38%</b><span>Disk</span><small>15 of 40 GB used</small></div></section><p class="note machine-extra">Services: all 2 running</p>
+<section><h2>Uptime</h2><img src="m-cedar-uptime-month.png?v=1798200680" alt="Uptime, last month"></section>
+<section><h2>CPU</h2><img src="m-cedar-cpu-month.png?v=1798200680" alt="CPU, last month"></section>
+<section><h2>Memory</h2><img src="m-cedar-mem-month.png?v=1798200680" alt="Memory, last month"></section>
+<section><h2>Disk space</h2><img src="m-cedar-disk-month.png?v=1798200680" alt="Disk space, last month"></section>
+<section><h2>Network traffic</h2><img src="m-cedar-net-month.png?v=1798200680" alt="Network traffic, last month"></section>
+</main>
+<footer>Drawn 2026-12-25 13:05</footer>
+</body>
+</html>
