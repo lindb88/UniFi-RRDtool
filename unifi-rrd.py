@@ -64,7 +64,7 @@ SERVER_DISKS = ""
 # Other servers on the Servers page, polled over SSH with dashagent (see
 # agent/README.md). One line per server, in the order shown:
 #   MACHINE = vps1 _dashboard@vps1.example.net VPS 1
-#   MACHINE = vps2 ssh://_dashboard@vps2.example.net:4123 VPS 2
+#   MACHINE = vps2 ssh://_dashboard@vps2.example.net:4022 VPS 2
 # Without MACHINE lines, other servers are read from the old Dashboard
 # project's data folder instead: DASHBOARD_DATA, empty =
 # /var/www/dashboard/data if it exists; "off" = don't show other machines.
@@ -95,7 +95,7 @@ PROXMOX_FINGERPRINT = ""
 # price area: SE1 (Luleå), SE2, SE3 or SE4. Empty = off.
 ELECTRICITY_ZONE = ""
 
-# The web address the pages are served at, e.g. status.lindb.net (used by
+# The web address the pages are served at, e.g. status.example.net (used by
 # the installers for the web server config, and shown by --check). Empty =
 # http://<this server>/router/.
 SITE_NAME = ""
@@ -113,7 +113,7 @@ SITE_NAME = ""
 # DATA_DIR is this machine's own data folder (empty = the folder of
 # RRD_FILE): servers, electricity, the SSH key, health and log.
 # PUSH_TO is the display machine's receiving login, e.g.
-# unifi-rrd-in@status.lindb.net or unifi-rrd-in@status.lindb.net:2222.
+# unifi-rrd-in@status.example.net or unifi-rrd-in@status.example.net:2222.
 ROLE = "all"
 DATA_DIR = ""
 
@@ -1375,7 +1375,7 @@ def retire_machines():
 
 
 def _polled_graph(name):
-    """"hm-haunt-cpu" -> (folder, "haunt", machine), for the graph code."""
+    """"hm-holly-cpu" -> (folder, "holly", machine), for the graph code."""
     prefix, rest = name.split("-", 1)
     mid = rest.rsplit("-", 1)[0]
     for p, folder, saved in machine_groups():
@@ -5014,12 +5014,12 @@ def check_setting(key, val):
         return None if not val or re.fullmatch(r"/[^\n]+\.json", val) else "PUBLIC_FILE must be an absolute path ending in .json"
     if key == "PUSH_TO":
         if val and not PUSH_RE.match(val):
-            return "PUSH_TO must be user@host or user@host:port, e.g. unifi-rrd-in@status.lindb.net"
+            return "PUSH_TO must be user@host or user@host:port, e.g. unifi-rrd-in@status.example.net"
         return None
     if key == "SITE_NAME":
         if val and not (re.match(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$", val)
                         and len(val) <= 253):
-            return "SITE_NAME must be a host name like status.lindb.net (or empty)"
+            return "SITE_NAME must be a host name like status.example.net (or empty)"
         return None
     if key == "ELECTRICITY_ZONE":
         if val and val.upper() not in ZONES:

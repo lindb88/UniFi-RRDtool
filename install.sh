@@ -382,7 +382,7 @@ EOF
     OLD_SITE=$(setting SITE_NAME)
     if [ -z "$OLD_SITE" ] || [ "$RECONF" = yes ]; then
         while :; do
-            ask "Web address for the pages (e.g. status.lindb.net)" "$OLD_SITE"
+            ask "Web address for the pages (e.g. status.example.net)" "$OLD_SITE"
             SITE=$REPLY
             [ -n "$SITE" ] && valid SITE_NAME "$SITE" && break
         done
@@ -612,7 +612,7 @@ if [ "$ROLE" = collector ]; then
     OLD_PUSH=$(setting PUSH_TO)
     if [ -z "$OLD_PUSH" ] || [ "$RECONF" = yes ] || [ "$ROLE_ARG" = collector ]; then
         while :; do
-            ask "The display machine's receiving login (e.g. unifi-rrd-in@status.lindb.net, :port if not 22)" "$OLD_PUSH"
+            ask "The display machine's receiving login (e.g. unifi-rrd-in@status.example.net, :port if not 22)" "$OLD_PUSH"
             PUSH=$REPLY
             [ -n "$PUSH" ] && valid PUSH_TO "$PUSH" && break
         done

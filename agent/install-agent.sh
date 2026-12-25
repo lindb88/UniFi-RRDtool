@@ -5,7 +5,7 @@
 # never adds the same key twice.
 #
 # Usage, as root:
-#   install-agent.sh -k "ssh-ed25519 AAAA... dashboard@ghost" [-c config-example] agent-binary
+#   install-agent.sh -k "ssh-ed25519 AAAA... dashboard@hazel" [-c config-example] agent-binary
 #
 # Usually run for you by deploy-agent.sh on the main server.
 

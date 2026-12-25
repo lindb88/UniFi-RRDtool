@@ -419,7 +419,7 @@ if grep -q '^SITE_NAME' "$CONF" && [ "$RECONF" = no ]; then
     echo "Web address: ${SITE:-http://this-server/$URL_PATH/} (run with --reconfigure to change)"
 else
     while :; do
-        ask "Web address for the pages (a host name like status.lindb.net, or none for http://this-server/$URL_PATH/)" "${OLD_SITE:-none}"
+        ask "Web address for the pages (a host name like status.example.net, or none for http://this-server/$URL_PATH/)" "${OLD_SITE:-none}"
         SITE=$REPLY
         case $SITE in none|NONE|"") SITE=""; break ;; esac
         valid SITE_NAME "$SITE" && break

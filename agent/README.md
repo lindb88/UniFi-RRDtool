@@ -15,7 +15,7 @@ On the main server, as root (needs Go 1.24: `pkg_add go` on OpenBSD,
 
 ```
 agent/build.sh
-agent/deploy-agent.sh -p 4123 -s vps1 -t "VPS 1" thunder@wraith.lindb.net
+agent/deploy-agent.sh -p 4022 -s vps1 -t "VPS 1" admin@willow.example.net
 ```
 
 `deploy-agent.sh` detects the remote OS (Debian or OpenBSD) and CPU,
@@ -30,7 +30,7 @@ the data folder: `/var/db/unifi-rrd/.ssh/id_ed25519` on OpenBSD,
 On the remote server the key is limited to the agent:
 
 ```
-restrict,command="/usr/local/bin/dashagent" ssh-ed25519 AAAA... unifi-rrd@ghost
+restrict,command="/usr/local/bin/dashagent" ssh-ed25519 AAAA... unifi-rrd@hazel
 ```
 
 `dashagent` prints one JSON report to stdout and exits. It never listens on

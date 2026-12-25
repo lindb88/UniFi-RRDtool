@@ -165,30 +165,30 @@ are.
 
 | Machine | Where | Role |
 | --- | --- | --- |
-| wraith | VPS1, Debian | the display machine: `status.lindb.net`, polls reaper, electricity |
-| reaper | VPS2, OpenBSD | a server, polled by wraith |
-| ghost | VM on virt, Debian | the collector: UniFi, IKEA, virt (Proxmox), haunt |
-| virt | home, Proxmox | read by ghost through the Proxmox API |
-| haunt | VM on virt, OpenBSD | a server, polled by ghost over the LAN |
+| willow | VPS1, Debian | the display machine: `status.example.net`, polls rowan, electricity |
+| rowan | VPS2, OpenBSD | a server, polled by willow |
+| hazel | VM on oak, Debian | the collector: UniFi, IKEA, oak (Proxmox), holly |
+| oak | home, Proxmox | read by hazel through the Proxmox API |
+| holly | VM on oak, OpenBSD | a server, polled by hazel over the LAN |
 
 As root:
 
-1. **DNS:** an A record `status` in the lindb.net zone, pointing at wraith.
+1. **DNS:** an A record `status` in the example.net zone, pointing at willow.
    Behind Cloudflare's proxy: *DNS only* (grey cloud) while certbot gets
    the certificate in step 3.
 
-2. **On ghost:** update (this also takes over wraith, reaper and the prices
-   from the Dashboard project), and export what wraith takes over:
+2. **On hazel:** update (this also takes over willow, rowan and the prices
+   from the Dashboard project), and export what willow takes over:
 
    ```
    curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
    cd UniFi-RRDtool-hardening
    sh install.sh
    unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
-   scp /root/unifi-rrd-export.tar.gz root@wraith:
+   scp /root/unifi-rrd-export.tar.gz root@willow:
    ```
 
-3. **On wraith:**
+3. **On willow:**
 
    ```
    curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
@@ -196,62 +196,62 @@ As root:
    sh install.sh --display --import /root/unifi-rrd-export.tar.gz
    ```
 
-   It asks for the web address (`status.lindb.net`) and offers an HTTPS
+   It asks for the web address (`status.example.net`) and offers an HTTPS
    certificate (certbot, renews by itself). `--import --display` takes the
-   electricity history, reaper (its history, its `MACHINE` line and the SSH
-   key it accepts: wraith polls it from now on), and wraith's own history
+   electricity history, rowan (its history, its `MACHINE` line and the SSH
+   key it accepts: willow polls it from now on), and willow's own history
    as a polled server, which becomes its "this server" graphs (found by its
    host name). It takes no UniFi, IKEA or Proxmox keys.
 
-4. **On ghost:** make it the collector:
+4. **On hazel:** make it the collector:
 
    ```
    sh install.sh --collector
    ```
 
-   It asks about Proxmox (once: virt's address and a read-only API token;
-   see *Proxmox VE*), for wraith's receiving login
-   (`unifi-rrd-in@status.lindb.net`, with `:port` if SSH isn't on 22), and
-   which of its servers stay with ghost: answer `none` (wraith and reaper
-   are wraith's now; haunt comes in step 6). It hands the prices to wraith
+   It asks about Proxmox (once: oak's address and a read-only API token;
+   see *Proxmox VE*), for willow's receiving login
+   (`unifi-rrd-in@status.example.net`, with `:port` if SSH isn't on 22), and
+   which of its servers stay with hazel: answer `none` (willow and rowan
+   are willow's now; holly comes in step 6). It hands the prices to willow
    and prints a line like
-   `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@ghost'`.
+   `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@hazel'`.
 
-5. **On wraith:** run that line, in the UniFi-RRDtool-hardening folder. Then press
-   Enter on ghost: the installer tests a send, and from then on every run
+5. **On willow:** run that line, in the UniFi-RRDtool-hardening folder. Then press
+   Enter on hazel: the installer tests a send, and from then on every run
    sends.
 
-6. **On ghost:** add haunt (Go builds the agent; `-b doas` on OpenBSD):
+6. **On hazel:** add holly (Go builds the agent; `-b doas` on OpenBSD):
 
    ```
    apt install golang-go
    agent/build.sh
-   agent/deploy-agent.sh -b doas -s haunt -t haunt thunder@HAUNT-LAN-ADDRESS
+   agent/deploy-agent.sh -b doas -s holly -t holly admin@HOLLY-LAN-ADDRESS
    ```
 
-7. **Finish:** on ghost, send old links on to the new address, in the
-   Apache site that serves lindb.net, and delete the export file on both
+7. **Finish:** on hazel, send old links on to the new address, in the
+   Apache site that serves example.net, and delete the export file on both
    machines:
 
    ```
-   Redirect permanent /router/ https://status.lindb.net/
+   Redirect permanent /router/ https://status.example.net/
    ```
 
-   wraith no longer needs the agent it ran for the Dashboard:
+   willow no longer needs the agent it ran for the Dashboard:
    `userdel _dashboard` and `rm /usr/local/bin/dashagent /etc/dashagent.conf`
-   there close that login. Then remove the Dashboard on ghost (see *Moving
+   there close that login. Then remove the Dashboard on hazel (see *Moving
    from the Dashboard project*).
 
 A server's title is the end of its `MACHINE` line (`MACHINE = vps2
-ssh://... reaper` shows "reaper"); keep the id (`vps2`), or its history
+ssh://... rowan` shows "rowan"); keep the id (`vps2`), or its history
 starts over.
 
-The pages fill in on wraith within 5 minutes of the first send. Check with
-`runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on ghost
-it also tries a send (`--dry-run`); on wraith it shows when the last data
-from home came, and polls reaper.
+The pages fill in on willow within 5 minutes of the first send. Check with
+`runuser -u unifi-rrd -- unifi-rrd.py --check` on either machine: on hazel
+it also tries a send (`--dry-run`); on willow it shows when the last data
+from home came, and polls rowan.
 
-To change wraith's address or ghost's target later, run the same command
+To change willow's address or hazel's target later, run the same command
 with `--reconfigure` added.
 
 ### A password from the internet, none from home
@@ -310,14 +310,14 @@ server's own graphs (CPU, memory, disks, network, uptime) carry on as a
 monitored server named after it; its temperatures are kept in a file but
 not shown, as for other servers.
 
-On the old server (ghost), as root:
+On the old server (hazel), as root:
 
 ```
 sh install.sh                                   # the new version (see Install); takes over from the Dashboard first
 runuser -u unifi-rrd -- unifi-rrd.py --check    # VPS 1, VPS 2 and the prices should answer
 rm /etc/cron.d/unifi-rrd                        # stop collecting here
 unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
-scp /root/unifi-rrd-export.tar.gz thunder@openbsd-box:
+scp /root/unifi-rrd-export.tar.gz admin@openbsd-box:
 ```
 
 The archive holds the API key and the SSH key: it is readable only by
@@ -329,7 +329,7 @@ On the new server (OpenBSD), as root:
 
 ```
 ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xzf -
-doas sh UniFi-RRDtool-hardening/install-openbsd.sh --import /home/thunder/unifi-rrd-export.tar.gz
+doas sh UniFi-RRDtool-hardening/install-openbsd.sh --import /home/admin/unifi-rrd-export.tar.gz
 ```
 
 `--import` restores every RRD from its dump with the new server's own
@@ -347,39 +347,39 @@ needed to build the agent):
 ```
 pkg_add go
 UniFi-RRDtool-hardening/agent/build.sh
-doas UniFi-RRDtool-hardening/agent/deploy-agent.sh -s ghost -t ghost thunder@ghost.lan
+doas UniFi-RRDtool-hardening/agent/deploy-agent.sh -s hazel -t hazel admin@hazel.lan
 ```
 
 The id after `-s` must be the old server's short host name (the one
 `--import` printed), so it continues the history.
 
-**The address: status.lindb.net.** The installer asks for the web address
+**The address: status.example.net.** The installer asks for the web address
 (`SITE_NAME`). With one, httpd serves the pages at the site's root
-(`https://status.lindb.net/`), and the installer offers a free Let's
+(`https://status.example.net/`), and the installer offers a free Let's
 Encrypt certificate with OpenBSD's `acme-client`, renewed by root's
 crontab. On the LAN the pages are also at `http://<the box's address>/`.
 For that to work from outside:
 
-1. **DNS**: an A record `status` in the lindb.net zone, pointing at your
+1. **DNS**: an A record `status` in the example.net zone, pointing at your
    public address.
 2. **Port forwarding** in UniFi (*Settings > Security > Port Forwarding*,
    or *Firewall & Security* in newer versions): TCP 80 and 443 to the
    OpenBSD box.
-3. **Cloudflare** (lindb.net is behind it): either keep the record
+3. **Cloudflare** (example.net is behind it): either keep the record
    *DNS only* (grey cloud) and use the Let's Encrypt certificate, or
    proxy it (orange cloud). If you proxy it, set the record to *DNS only*
    while `acme-client` gets the first certificate, and set SSL/TLS to
    *Full (strict)*. Or skip `acme-client` and install a Cloudflare
    *Origin certificate* in the same two files
-   (`/etc/ssl/status.lindb.net.fullchain.pem`,
-   `/etc/ssl/private/status.lindb.net.key`), with the TLS block from
+   (`/etc/ssl/status.example.net.fullchain.pem`,
+   `/etc/ssl/private/status.example.net.key`), with the TLS block from
    `/etc/httpd.conf`'s example below.
 
-Old links to `lindb.net/router/` can go on to the new address from
-ghost's Apache, in the site that serves lindb.net:
+Old links to `example.net/router/` can go on to the new address from
+hazel's Apache, in the site that serves example.net:
 
 ```
-Redirect permanent /router/ https://status.lindb.net/
+Redirect permanent /router/ https://status.example.net/
 ```
 
 The installer writes `/etc/httpd.conf` only when there is none. If you
@@ -387,11 +387,11 @@ already have one, it prints the `server` block to add. The TLS block it
 writes with a certificate:
 
 ```
-server "status.lindb.net" {
+server "status.example.net" {
 	listen on * tls port 443
 	tls {
-		certificate "/etc/ssl/status.lindb.net.fullchain.pem"
-		key "/etc/ssl/private/status.lindb.net.key"
+		certificate "/etc/ssl/status.example.net.fullchain.pem"
+		key "/etc/ssl/private/status.example.net.key"
 	}
 	root "/unifi-rrd"
 	directory index "index.html"
@@ -449,7 +449,7 @@ every graph with it.
 
 ## Server page
 
-A **Server** page (named after the machine, e.g. "ghost") shows the machine
+A **Server** page (named after the machine, e.g. "hazel") shows the machine
 the dashboard runs on: a status box with uptime, CPU, memory, disk and the
 hottest temperature, and graphs for
 
@@ -492,15 +492,15 @@ sets up the `_dashboard` login and adds the line for you), see
 
 ```
 agent/build.sh
-agent/deploy-agent.sh -p 4123 -s vps1 -t "VPS 1" thunder@wraith.lindb.net
+agent/deploy-agent.sh -p 4022 -s vps1 -t "VPS 1" admin@willow.example.net
 ```
 
 or add a line by hand to `/etc/unifi-rrd/unifi-rrd.conf`, one per server,
 in the order shown:
 
 ```
-MACHINE = vps1 ssh://_dashboard@wraith.lindb.net:4123 VPS 1
-MACHINE = vps2 _dashboard@reaper.lindb.net VPS 2
+MACHINE = vps1 ssh://_dashboard@willow.example.net:4022 VPS 1
+MACHINE = vps2 _dashboard@rowan.example.net VPS 2
 ```
 
 The SSH key, known hosts and an optional ssh `config` are in

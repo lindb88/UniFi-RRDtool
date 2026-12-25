@@ -14,7 +14,7 @@
 #   -t title   name shown on the page (default: the id)
 #
 # Example:
-#   agent/deploy-agent.sh -p 4123 -s vps1 -t "VPS 1" thunder@wraith.lindb.net
+#   agent/deploy-agent.sh -p 4022 -s vps1 -t "VPS 1" admin@willow.example.net
 #
 # All steps share one SSH connection, so you log in once.
 

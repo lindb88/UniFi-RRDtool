@@ -877,7 +877,7 @@ class HtmlTests(Base):
                 {"name": "<img src=x onerror=1>", "room": "<b>room", "kind": "plug", "reachable": True,
                  "on": True, "readings": ["5 W"], "battery": 10}]}, fh)
         with open(os.path.join(self.data, "server-status.json"), "w") as fh:
-            json.dump({"host": "<i>ghost</i>", "uptime": 100, "cpu": 1, "mem": [1, 2],
+            json.dump({"host": "<i>hazel</i>", "uptime": 100, "cpu": 1, "mem": [1, 2],
                        "disks": {}, "temps": {}}, fh)
         with open(os.path.join(self.data, "machines.json"), "w") as fh:
             json.dump({"order": ["vps"], "machines": {"vps": {"title": "<u>VPS</u>", "online": False,
@@ -886,7 +886,7 @@ class HtmlTests(Base):
         pages = {f: read(os.path.join(self.web, f)) for f in os.listdir(self.web) if f.endswith(".html")}
         self.assertIn("index.html", pages)
         for name, text in pages.items():
-            for raw in ("<script>", "<img src=x", "<b>room", "<i>ghost", "<u>VPS", "<x>", "<now>"):
+            for raw in ("<script>", "<img src=x", "<b>room", "<i>hazel", "<u>VPS", "<x>", "<now>"):
                 self.assertNotIn(raw, text, f"{raw} unescaped in {name}")
         self.assertIn("&lt;script&gt;", pages["index.html"])
 
@@ -1060,7 +1060,7 @@ class InstallerTests(unittest.TestCase):
             os.makedirs(data)
             with open(os.path.join(dash, "collector.conf"), "w") as fh:
                 fh.write("server main local Main server\n"
-                         "server vps1 ssh ssh://_dashboard@wraith.example:4123 VPS 1\n"
+                         "server vps1 ssh ssh://_dashboard@willow.example:4022 VPS 1\n"
                          "#server old ssh _dashboard@old.example Old\n"
                          "server bad ssh -oProxyCommand=evil Bad\n"
                          "electricity se1 SE1 Electricity\n")
@@ -1083,7 +1083,7 @@ class InstallerTests(unittest.TestCase):
                                capture_output=True, env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(read(conf), "TITLE = Hemma\n"
-                                         "MACHINE = vps1 ssh://_dashboard@wraith.example:4123 VPS 1\n"
+                                         "MACHINE = vps1 ssh://_dashboard@willow.example:4022 VPS 1\n"
                                          "ELECTRICITY_ZONE = SE1\n")
             ssh = os.path.join(data, ".ssh")
             self.assertEqual(read(os.path.join(ssh, "id_ed25519")), "KEY\n")
@@ -1105,12 +1105,12 @@ class InstallerTests(unittest.TestCase):
             conf = os.path.join(tmp, "httpd.conf")
             script = (f'set -eu\nURL_PATH=router\nHTTPD_CONF={conf}\nhttpd() {{ :; }}\n'
                       'die() { echo "$*"; exit 1; }\n' + blk + 'write_httpd "$1"\n')
-            subprocess.run(["sh", "-c", script, "sh", "yes"], check=True, env=dict(os.environ, SITE="status.lindb.net"))
+            subprocess.run(["sh", "-c", script, "sh", "yes"], check=True, env=dict(os.environ, SITE="status.example.net"))
             c = read(conf)
-            self.assertEqual(c.count('server "status.lindb.net"'), 2)
+            self.assertEqual(c.count('server "status.example.net"'), 2)
             self.assertIn("listen on * tls port 443", c)
             self.assertIn('root "/acme"', c)                                  # acme-client's challenges
-            self.assertIn('certificate "/etc/ssl/status.lindb.net.fullchain.pem"', c)
+            self.assertIn('certificate "/etc/ssl/status.example.net.fullchain.pem"', c)
             self.assertEqual(c.count('root "/unifi-rrd"'), 2)
             self.assertEqual(c.count("{"), c.count("}"))
             subprocess.run(["sh", "-c", script, "sh", "no"], check=True, env=dict(os.environ, SITE=""))
@@ -1120,9 +1120,9 @@ class InstallerTests(unittest.TestCase):
 
     def test_site_name_setting(self):
         m = load_module()
-        self.assertIsNone(m.check_setting("SITE_NAME", "status.lindb.net"))
+        self.assertIsNone(m.check_setting("SITE_NAME", "status.example.net"))
         self.assertIsNone(m.check_setting("SITE_NAME", ""))
-        for bad in ("status lindb.net", "https://status.lindb.net", "-a.net", "localhost", 'x.net" {'):
+        for bad in ("status example.net", "https://status.example.net", "-a.net", "localhost", 'x.net" {'):
             self.assertIsNotNone(m.check_setting("SITE_NAME", bad), bad)
 
     def test_allow_collector_limits_the_key_to_writing_one_folder(self):
@@ -1140,11 +1140,11 @@ class InstallerTests(unittest.TestCase):
                           'die() { echo "$*"; exit 1; }\n' + blk)
                 env = dict(os.environ, ALLOW_KEY=key, PATH=tmp + os.pathsep + os.environ["PATH"])
                 return subprocess.run(["sh", "-c", script], capture_output=True, text=True, env=env)
-            r = run("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@ghost")
+            r = run("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@hazel")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             line = read(os.path.join(tmp, "recv", ".ssh", "authorized_keys"))
             self.assertEqual(line, f'command="{tmp}/rrsync -wo -no-del /var/lib/unifi-rrd/home",restrict '
-                                   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@ghost\n")
+                                   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIabc unifi-rrd@hazel\n")
             self.assertEqual(os.stat(os.path.join(tmp, "recv", ".ssh", "authorized_keys")).st_mode & 0o777, 0o600)
             for bad in ("not a key", 'ssh-ed25519 AAAA" ,command="sh"', "ssh-ed25519 AAAA\nssh-rsa BBBB"):
                 with self.subTest(bad=bad):
@@ -1566,7 +1566,7 @@ class ElectricityTests(Base):
 # --------------------------------------------------- machines over SSH --
 
 AGENT_REPORT = {
-    "agent_schema": 1, "agent_version": "0.9.2", "time": "2026-12-18T15:00:00Z", "hostname": "wraith",
+    "agent_schema": 1, "agent_version": "0.9.2", "time": "2026-12-18T15:00:00Z", "hostname": "willow",
     "os": {"name": "Debian GNU/Linux", "version": "13", "kernel": "6.12"}, "arch": "amd64",
     "uptime_seconds": 86400, "load": [0.5, 0.4, 0.3],
     "cpu": {"count": 2, "total_ticks": 10000, "idle_ticks": 9000},
@@ -1598,15 +1598,15 @@ f={self.reports}/$(echo "$dest" | tr -c 'A-Za-z0-9\n' _)$word.json
 cat "$f"
 """)
         os.chmod(ssh, 0o755)
-        self.m.MACHINES = [("vps1", "_dashboard@wraith.example", "VPS 1"),
-                           ("vps2", "ssh://_dashboard@reaper.example:4123", "VPS 2 <b>")]
+        self.m.MACHINES = [("vps1", "_dashboard@willow.example", "VPS 1"),
+                           ("vps2", "ssh://_dashboard@rowan.example:4022", "VPS 2 <b>")]
         self.m.SERVER_PAGE = 1
-        self.report("_dashboard@wraith.example", AGENT_REPORT)
-        self.report("ssh://_dashboard@reaper.example:4123", dict(AGENT_REPORT, hostname="reaper"))
+        self.report("_dashboard@willow.example", AGENT_REPORT)
+        self.report("ssh://_dashboard@rowan.example:4022", dict(AGENT_REPORT, hostname="rowan"))
         upd = {"agent_schema": 1, "time": "2026-12-18T15:00:00Z",
                "updates": {"kind": "apt", "available": 3, "security": 1, "items": ["openssl"]}}
-        self.report("_dashboard@wraith.example", upd, "updates")
-        self.report("ssh://_dashboard@reaper.example:4123", upd, "updates")
+        self.report("_dashboard@willow.example", upd, "updates")
+        self.report("ssh://_dashboard@rowan.example:4022", upd, "updates")
 
     def path(self, dest, word=""):
         return os.path.join(self.reports, re.sub(r"[^A-Za-z0-9]", "_", dest) + word + ".json")
@@ -1632,7 +1632,7 @@ cat "$f"
         pm = self.m.parse_machine
         self.assertEqual(pm("vps1 _dashboard@vps1.example.net VPS 1"),
                          ("vps1", "_dashboard@vps1.example.net", "VPS 1"))
-        self.assertEqual(pm("vps2 ssh://_dashboard@[fd00::2]:4123")[2], "vps2")
+        self.assertEqual(pm("vps2 ssh://_dashboard@[fd00::2]:4022")[2], "vps2")
         self.assertEqual(pm("box mybox")[1], "mybox")
         for bad in ("vps1", "v/1 host", "vps1 -oProxyCommand=x", "vps1 host;rm", "vps1 a@b@c",
                     "vps1 host " + "x" * 81):
@@ -1655,7 +1655,7 @@ cat "$f"
             self.m.load_config()
 
     def test_rates_need_two_reports_and_are_saved_after_the_write(self):
-        dest = "_dashboard@wraith.example"
+        dest = "_dashboard@willow.example"
         ms = self.run_machines()
         self.assertIsNone(ms["vps1"]["cpu"])                         # first report: nothing to compare
         self.assertEqual(ms["vps1"]["net"]["eth0"], [None, None])
@@ -1667,7 +1667,7 @@ cat "$f"
         self.assertEqual(float(rows[-1]["v"]["cpu"]), 25.0)
 
     def test_failed_write_keeps_the_old_counters(self):
-        dest = "_dashboard@wraith.example"
+        dest = "_dashboard@willow.example"
         self.run_machines()
         self.advance(dest, 300, 11000, 9750, 1300000)
         os.environ["FAKE_RRD_FAIL"] = "m-vps1-cpu"
@@ -1681,7 +1681,7 @@ cat "$f"
         self.assertEqual(ms["vps1"]["cpu"], 50.0)                    # from the first report (75 from the lost one)
 
     def test_counter_reset_and_long_gap(self):
-        dest = "_dashboard@wraith.example"
+        dest = "_dashboard@willow.example"
         self.run_machines()
         self.advance(dest, 300, 500, 400, 10)                        # rebooted: counters restarted
         ms = self.run_machines()
@@ -1692,25 +1692,25 @@ cat "$f"
         self.assertIsNone(ms["vps1"]["cpu"])
 
     def test_unreachable_machine(self):
-        with open(self.path("ssh://_dashboard@reaper.example:4123") + ".err", "w") as fh:
-            fh.write("ssh: connect to host reaper.example port 4123: Connection refused\n")
+        with open(self.path("ssh://_dashboard@rowan.example:4022") + ".err", "w") as fh:
+            fh.write("ssh: connect to host rowan.example port 4022: Connection refused\n")
         with self.assertRaisesRegex(self.m.Fail, "VPS 2 <b>: ssh: connect to host"):
             self.run_machines()
         saved = self.m._load(self.m._server_file("machines.json"), {})
         self.assertFalse(saved["machines"]["vps2"]["online"])
         self.assertTrue(saved["machines"]["vps1"]["online"])         # the other one still stored
         html_ = self.m.machine_html("vps2", saved["machines"]["vps2"])
-        self.assertNotIn("4123", html_)                              # no details on the page
+        self.assertNotIn("4022", html_)                              # no details on the page
         self.assertIn("VPS 2 &lt;b&gt;", html_)
 
     def test_bad_agent_output(self):
         for content, msg in (("not json", "not valid JSON"), ('{"agent_schema": 2}', "schema 2"),
                              ("[1]", "not a JSON object")):
-            with open(self.path("_dashboard@wraith.example"), "w") as fh:
+            with open(self.path("_dashboard@willow.example"), "w") as fh:
                 fh.write(content)
             with self.subTest(content=content):
                 with self.assertRaisesRegex(self.m.Fail, msg):
-                    self.m._ssh("_dashboard@wraith.example")
+                    self.m._ssh("_dashboard@willow.example")
 
     def test_update_checks_hourly_and_only_a_yes_no_on_the_page(self):
         self.run_machines()
@@ -1731,7 +1731,7 @@ cat "$f"
         self.assertEqual(len([c for c in self.calls() if c.endswith(" updates")]), 3)
 
     def test_old_agent_without_update_support(self):
-        self.report("_dashboard@wraith.example", AGENT_REPORT, "updates")   # ignores the word
+        self.report("_dashboard@willow.example", AGENT_REPORT, "updates")   # ignores the word
         ms = self.run_machines()
         self.assertIn("upgrade it", ms["vps1"]["updates"]["error"])
 
@@ -1745,7 +1745,7 @@ cat "$f"
             {"mount": m, "total_bytes": t, "used_bytes": u} for m, t, u in (
                 ("/", 1e9, 0.14e9), ("/usr", 6e9, 2.6e9), ("/tmp", 2e9, 1e5), ("/home", 50e9, 0),
                 ("/usr/local", 10e9, 0.7e9), ("/boot/efi", 0.5e9, 0.04e9))])
-        self.report("_dashboard@wraith.example", rep)
+        self.report("_dashboard@willow.example", rep)
         self.run_machines()
         opts, defs = self.m.graph_defs("m-vps1-disk", "day")
         self.assertEqual(check_graph(defs), [])
@@ -1759,7 +1759,7 @@ cat "$f"
         self.assertIn("COMMENT:Nearly empty, not drawn\\: /tmp, /home\\n", defs)
 
     def test_disk_box_counts_every_partition(self):
-        # reaper: OpenBSD, "/" is a small part of the disk
+        # rowan: OpenBSD, "/" is a small part of the disk
         disks = {"/": [0.114e9, 1e9], "/usr": [3.44e9, 6e9], "/usr/local": [1.65e9, 10e9],
                  "/home": [0.18e9, 20e9], "/tmp": [0, 2e9], "/var": [0.11e9, 3e9]}
         tile = self.m.disk_tile(disks)
@@ -1769,12 +1769,12 @@ cat "$f"
         self.assertEqual(self.m.disk_bit({"/": [0.1e9, 1e9]}), "disk 10%")
         self.assertEqual(self.m.disk_tile({}), ("Disk", "?", ""))
         self.assertEqual(self.m.disk_tile({"/": [None, 1e9]}), ("Disk", "?", ""))
-        h = self.m.machine_html("x", {"title": "reaper", "online": True, "uptime": 1, "cpu": 1.0,
+        h = self.m.machine_html("x", {"title": "rowan", "online": True, "uptime": 1, "cpu": 1.0,
                                       "mem": [1e9, 2e9], "disks": disks})
         self.assertIn("of 42 GB used", h)
 
     def test_graphs_and_history_names_are_unchanged(self):
-        dest = "_dashboard@wraith.example"
+        dest = "_dashboard@willow.example"
         self.run_machines()
         self.advance(dest, 300, 11000, 9750, 1300000)
         self.run_machines()
@@ -1806,11 +1806,11 @@ class MoveTests(Base):
         with open(m.CONFIG_FILE, "w") as fh:
             fh.write(f"CONSOLE = https://192.168.1.1\nAPI_KEY_FILE = {m.API_KEY_FILE}\n"
                      f"RRD_FILE = {self.data}/router.rrd\nSERVER_DISKS = / /home\n"
-                     "MACHINE = vps1 _dashboard@wraith.example VPS 1\nELECTRICITY_ZONE = SE1\n")
+                     "MACHINE = vps1 _dashboard@willow.example VPS 1\nELECTRICITY_ZONE = SE1\n")
         m.create_rrd()
         m.update_server_rrds({"cpu": 5.0, "uptime": 1000, "mem": [1e9, 4e9], "disks": {"/": [1e9, 2e9]},
                               "net": {"eth0": [100, 200]}, "temps": {"Package id 0": 50.0},
-                              "host": "ghost", "record": {"seconds": 9e6, "boot": 1, "until": 2}})
+                              "host": "hazel", "record": {"seconds": 9e6, "boot": 1, "until": 2}})
         m._save(os.path.join(self.data, "usage.state"), {"v": 2})
         m._save(os.path.join(self.data, "health.json"), {"x": 1})
         os.makedirs(os.path.join(self.data, ".ssh"))
@@ -1934,7 +1934,7 @@ for root, dirs, files in os.walk(src):
 
     def collector(self):
         m = self.m
-        m.ROLE, m.PUSH_TO = "collector", "unifi-rrd-in@status.lindb.net:2222"
+        m.ROLE, m.PUSH_TO = "collector", "unifi-rrd-in@status.example.net:2222"
         m.read_key = lambda: "key"
         api = standard_api()
         api.add("/proxy/network/v2/api/site/default/traffic-flows", lambda p, post: {"total_element_count": 1})
@@ -1944,7 +1944,7 @@ for root, dirs, files in os.walk(src):
         m.SERVER_PAGE = 1
         m.collect_server = lambda commit=True: {
             "cpu": 3.0, "uptime": 5000, "mem": [1e9, 8e9], "disks": {"/": [1e9, 9e9]},
-            "net": {"eno1": [1, 2]}, "temps": {"Package id 0": 45.0}, "host": "ghost",
+            "net": {"eno1": [1, 2]}, "temps": {"Package id 0": 45.0}, "host": "hazel",
             "record": {"seconds": 9e6}}
         # a leftover from before the move: never sent
         m._save(os.path.join(self.data, "electricity-se1-days.json"), {})
@@ -1975,7 +1975,7 @@ for root, dirs, files in os.walk(src):
     def test_collector_sends_and_draws_nothing(self):
         self.assertEqual(self.collector(), 0)
         args = json.loads(read(self.rsync_log).splitlines()[-1])
-        self.assertEqual(args[-1], "unifi-rrd-in@status.lindb.net:")
+        self.assertEqual(args[-1], "unifi-rrd-in@status.example.net:")
         self.assertIn("--delay-updates", args)
         e = args[args.index("-e") + 1]
         self.assertIn("-p 2222", e)
@@ -1999,7 +1999,7 @@ for root, dirs, files in os.walk(src):
         finally:
             del os.environ["FAKE_RSYNC_FAIL"]
         h = json.loads(read(os.path.join(self.data, "health.json")))
-        self.assertIn("Connection refused", h["send to status.lindb.net"]["error"])
+        self.assertIn("Connection refused", h["send to status.example.net"]["error"])
 
     def test_display_draws_everything_from_home_data(self):
         self.collector()
@@ -2012,7 +2012,7 @@ for root, dirs, files in os.walk(src):
                   "h-temp-day.png", "server-cpu-day.png"):
             self.assertIn(f, pages)
         server = read(os.path.join(d.WEB_DIR, "server.html"))
-        self.assertIn("ghost", server)                                         # the collector, from home
+        self.assertIn("hazel", server)                                         # the collector, from home
         self.assertIn("vps3", server)                                          # the VPS itself
         self.assertTrue(os.path.exists(os.path.join(self.vps, "server-cpu.rrd")))   # its own, not home's
         self.assertFalse(os.path.exists(os.path.join(self.inbox, "health.json")))   # writes nothing there
@@ -2025,7 +2025,7 @@ for root, dirs, files in os.walk(src):
         obsd = {"obsd": {"title": "OpenBSD VM", "host": "puffy", "online": True,
                          "uptime": 70, "cpu": 4.0, "mem": [1e9, 2e9],
                          "disks": {"/": [1e9, 3e9]}, "net": {"vio0": [5, 6]}}}
-        self.m.MACHINES = [("obsd", "_dashboard@haunt.lan", "OpenBSD VM")]
+        self.m.MACHINES = [("obsd", "_dashboard@holly.lan", "OpenBSD VM")]
         self.m.update_ssh_machines = lambda: self.m.update_machine_rrds(json.loads(json.dumps(obsd)))
         self.m._save(self.m._pve_file("pve-status.json"), {"time": int(time.time()), "storage": [], "guests": [],
             "nodes": [{"name": "pve", "online": True, "ds": "n1", "cpu": 7.0, "cores": 8,
@@ -2035,20 +2035,20 @@ for root, dirs, files in os.walk(src):
         self.collector()
         d = self.display()
         # and one the display machine polls itself (a VPS)
-        reaper = {"reaper": {"title": "reaper", "host": "reaper", "online": True, "uptime": 80,
+        rowan = {"rowan": {"title": "rowan", "host": "rowan", "online": True, "uptime": 80,
                              "cpu": 2.0, "mem": [1e9, 2e9], "disks": {}, "net": {}}}
-        d.MACHINES = [("reaper", "ssh://_dashboard@reaper.example:4123", "reaper")]
-        d.update_ssh_machines = lambda: d.update_machine_rrds(json.loads(json.dumps(reaper)))
+        d.MACHINES = [("rowan", "ssh://_dashboard@rowan.example:4022", "rowan")]
+        d.update_ssh_machines = lambda: d.update_machine_rrds(json.loads(json.dumps(rowan)))
         with contextlib.redirect_stderr(io.StringIO()):
             d.run(False, d.Health())
         server = read(os.path.join(d.WEB_DIR, "server.html"))
         self.assertIn("OpenBSD VM", server)                                    # polled by the collector
         self.assertIn("pve (Proxmox)", server)
         self.assertIn("hm-obsd-cpu-day.png", server)
-        self.assertIn("m-reaper-cpu-day.png", server)                         # polled from here
-        self.assertLess(server.index("OpenBSD VM"), server.index('id="m-m-reaper"'))
+        self.assertIn("m-rowan-cpu-day.png", server)                         # polled from here
+        self.assertLess(server.index("OpenBSD VM"), server.index('id="m-m-rowan"'))
         self.assertIn('href="#m-hm-obsd"', server)
-        for name in ("hm-obsd-cpu", "m-reaper-uptime", "hm-obsd-uptime"):
+        for name in ("hm-obsd-cpu", "m-rowan-uptime", "hm-obsd-uptime"):
             self.assertEqual(check_graph(d.graph_defs(name, "day")[1]), [], name)
         self.assertEqual(check_graph(d.graph_defs("servers-uptime", "day")[1]), [])
         # all servers' network traffic in one graph: in stacked above, out below
@@ -2058,7 +2058,7 @@ for root, dirs, files in os.walk(src):
         self.assertEqual(check_graph(defs), [])
         areas = [x for x in defs if x.startswith("AREA:")]
         labels = [a.split(":")[2].strip() for a in areas]
-        self.assertEqual(labels[:3], ["vps3", "ghost", "OpenBSD VM"])            # in: this, home, polled
+        self.assertEqual(labels[:3], ["vps3", "hazel", "OpenBSD VM"])            # in: this, home, polled
         self.assertNotIn(":STACK", areas[0])
         self.assertTrue(all(a.endswith(":STACK") for a in areas[1:len(areas) // 2]))
         outs = areas[len(areas) // 2:]
@@ -2073,7 +2073,7 @@ for root, dirs, files in os.walk(src):
         self.assertIn("OpenBSD VM", read(os.path.join(d.WEB_DIR, "index.html")))
 
     def test_servers_nobody_polls_any_more_disappear(self):
-        # ghost polled vps1 and vps2 before; now it polls nothing
+        # hazel polled vps1 and vps2 before; now it polls nothing
         self.m.update_machine_rrds({"vps1": {"title": "VPS 1", "online": True, "uptime": 9e6, "cpu": None,
                                              "mem": [None, None], "disks": {}, "net": {}}})
         rec = json.loads(read(os.path.join(self.data, "machines.json")))["machines"]["vps1"]["record"]
@@ -2106,9 +2106,9 @@ for root, dirs, files in os.walk(src):
         c = self.m.check_setting
         self.assertIsNone(c("ROLE", "display"))
         self.assertIsNotNone(c("ROLE", "server"))
-        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.lindb.net"))
-        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.lindb.net:2222"))
-        for bad in ("status.lindb.net", "a@b;rm", "-oProxy@x", "a@b:c"):
+        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.example.net"))
+        self.assertIsNone(c("PUSH_TO", "unifi-rrd-in@status.example.net:2222"))
+        for bad in ("status.example.net", "a@b;rm", "-oProxy@x", "a@b:c"):
             self.assertIsNotNone(c("PUSH_TO", bad), bad)
         conf = os.path.join(self.tmp, "c.conf")
         with open(conf, "w") as fh:
@@ -2127,11 +2127,11 @@ class DisplayImportTests(MoveTests):
         self.m.update_machine_rrds({
             "vps1": {"title": "VPS 1", "host": me, "online": True, "uptime": 50, "cpu": 2.0,
                      "mem": [1e9, 2e9], "disks": {"/": [1e9, 4e9]}, "net": {"eth0": [10, 20]}},
-            "vps2": {"title": "VPS 2", "host": "reaper", "online": True, "uptime": 60, "cpu": 1.0,
+            "vps2": {"title": "VPS 2", "host": "rowan", "online": True, "uptime": 60, "cpu": 1.0,
                      "mem": [1e9, 2e9], "disks": {}, "net": {}}})
         self.m._save(os.path.join(self.data, "electricity-se1-days.json"), {"zone": "SE1", "days": {}})
         with open(self.m.CONFIG_FILE, "a") as fh:
-            fh.write("MACHINE = vps2 ssh://_dashboard@reaper.example:4123 VPS 2\n")
+            fh.write("MACHINE = vps2 ssh://_dashboard@rowan.example:4022 VPS 2\n")
         self.m.export_all(self.archive)
         new = load_module()
         new.CONFIG_FILE = os.path.join(self.tmp, "etc-vps", "unifi-rrd.conf")
@@ -2176,12 +2176,12 @@ class WebTests(Base):
         self.m.APACHE_SITES, self.m.APACHE_LOG_DIR = self.sites, self.logs
         self.m.WEB_LOGS = ""
         with open(os.path.join(self.sites, "unifi-rrd.conf"), "w") as fh:
-            fh.write("<VirtualHost *:80>\n  ServerName status.lindb.net\n"
+            fh.write("<VirtualHost *:80>\n  ServerName status.example.net\n"
                      "  CustomLog ${APACHE_LOG_DIR}/unifi-rrd-access.log combined\n</VirtualHost>\n"
-                     "<VirtualHost *:443>\n  ServerName status.lindb.net\n"
+                     "<VirtualHost *:443>\n  ServerName status.example.net\n"
                      "  CustomLog ${APACHE_LOG_DIR}/unifi-rrd-access.log combined\n</VirtualHost>\n")
         with open(os.path.join(self.sites, "lindb.conf"), "w") as fh:
-            fh.write("<VirtualHost *:443>\n ServerName lindb.net\n CustomLog \"|/usr/bin/rotatelogs x\" combined\n"
+            fh.write("<VirtualHost *:443>\n ServerName example.net\n CustomLog \"|/usr/bin/rotatelogs x\" combined\n"
                      "</VirtualHost>\n")
         self.status = os.path.join(self.logs, "unifi-rrd-access.log")
         self.other = os.path.join(self.logs, "other_vhosts_access.log")
@@ -2194,7 +2194,7 @@ class WebTests(Base):
                 fh.write(line + "\n")
 
     def test_finds_apache_logs(self):
-        self.assertEqual(self.m.web_logs(), [(self.other, None), (self.status, "status.lindb.net")])
+        self.assertEqual(self.m.web_logs(), [(self.other, None), (self.status, "status.example.net")])
         self.m.WEB_LOGS = "off"
         self.assertEqual(self.m.web_logs(), [])
         self.m.WEB_LOGS = "/x/a.log=Blog.Example.net /x/b.log"
@@ -2202,8 +2202,8 @@ class WebTests(Base):
 
     def test_domain_from_the_line(self):
         wd = self.m.web_domain
-        self.assertEqual(wd("lindb.net 1.2.3.4 - - [x]"), "lindb.net")
-        self.assertEqual(wd("Lindb.net:443 1.2.3.4 - - [x]"), "lindb.net")
+        self.assertEqual(wd("example.net 1.2.3.4 - - [x]"), "example.net")
+        self.assertEqual(wd("Example.net:443 1.2.3.4 - - [x]"), "example.net")
         self.assertEqual(wd("<script> x"), "other")
 
     def test_counts_each_line_once_and_survives_rotation(self):
@@ -2211,25 +2211,25 @@ class WebTests(Base):
         self.m.update_web()
         self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"], {})
         self.log(self.status, "a", "b")
-        self.log(self.other, "lindb.net:443 1.2.3.4 - - x", "www.lindb.net:80 1.2.3.4 - - x")
+        self.log(self.other, "example.net:443 1.2.3.4 - - x", "www.example.net:80 1.2.3.4 - - x")
         time.sleep(1.05)
         self.m.update_web()
         totals = json.loads(read(self.m._server_file("web.state")))["totals"]
-        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 2})
-        self.log(self.other, "lindb.net:443 half a line")                  # complete
+        self.assertEqual(totals, {"status.example.net": 2, "example.net": 2})
+        self.log(self.other, "example.net:443 half a line")                  # complete
         with open(self.other, "a") as fh:
-            fh.write("lindb.net:443 not finished")                     # no newline yet
+            fh.write("example.net:443 not finished")                     # no newline yet
         os.rename(self.status, self.status + ".1")                       # rotated
         self.log(self.status, "c")
         time.sleep(1.05)
         self.m.update_web()
         totals = json.loads(read(self.m._server_file("web.state")))["totals"]
-        self.assertEqual(totals, {"status.lindb.net": 3, "lindb.net": 3})
+        self.assertEqual(totals, {"status.example.net": 3, "example.net": 3})
         with open(self.other, "a") as fh:
             fh.write("\n")
         time.sleep(1.05)
         self.m.update_web()
-        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"]["lindb.net"], 4)
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"]["example.net"], 4)
         rows = self.rows(self.m._server_file("web.rrd"))
         self.assertEqual(len(rows), 3)   # the first run had nothing to write
 
@@ -2242,7 +2242,7 @@ class WebTests(Base):
         del os.environ["FAKE_RRD_FAIL"]
         time.sleep(1.05)
         self.m.update_web()
-        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"], {"status.lindb.net": 1})
+        self.assertEqual(json.loads(read(self.m._server_file("web.state")))["totals"], {"status.example.net": 1})
 
     def test_unreadable_log_is_reported(self):
         if os.geteuid() == 0:
@@ -2255,59 +2255,59 @@ class WebTests(Base):
     def test_graph_with_every_site(self):
         self.m.update_web()
         self.log(self.status, "a")
-        self.log(self.other, "lindb.net:443 x")
+        self.log(self.other, "example.net:443 x")
         time.sleep(1.05)
         self.m.update_web()
         self.m.SERVER_PAGE = 1
-        self.m._save(self.m._server_file("server-status.json"), {"host": "wraith"})
-        self.m.update_machine_rrds({"vps2": {"title": "reaper", "online": True, "uptime": 1, "cpu": None,
+        self.m._save(self.m._server_file("server-status.json"), {"host": "willow"})
+        self.m.update_machine_rrds({"vps2": {"title": "rowan", "online": True, "uptime": 1, "cpu": None,
                                              "mem": [None, None], "disks": {}, "net": {},
-                                             "web": {"lindb.net": 40, "reaper.lindb.net": 7}}})
+                                             "web": {"example.net": 40, "rowan.example.net": 7}}})
         opts, defs = self.m.web_defs("day")
         self.assertEqual(check_graph(defs), [])
         labels = [x.split(":")[2].strip() for x in defs if x.startswith("AREA:")]
-        self.assertEqual(labels, ["lindb.net (reaper)", "lindb.net (wraith)", "reaper.lindb.net (reaper)",
-                                  "status.lindb.net (wraith)"])
+        self.assertEqual(labels, ["example.net (rowan)", "example.net (willow)", "rowan.example.net (rowan)",
+                                  "status.example.net (willow)"])
         self.assertIn(("servers-web", "Web requests, all sites"), self.m.active_graphs())
 
     def test_counts_by_the_name_asked_for(self):
         with open(os.path.join(self.sites, "lindb.conf"), "w") as fh:
-            fh.write("<VirtualHost *:443>\n ServerName lindb.net\n ServerAlias www.lindb.net\n"
-                     " CustomLog ${APACHE_LOG_DIR}/lindb.net-access.log combined\n</VirtualHost>\n")
-        os.chmod(os.path.join(self.sites, "unifi-rrd.conf"), 0)   # root's only, as on wraith
-        self.m.SITE_NAME = "status.lindb.net"
+            fh.write("<VirtualHost *:443>\n ServerName example.net\n ServerAlias www.example.net\n"
+                     " CustomLog ${APACHE_LOG_DIR}/example.net-access.log combined\n</VirtualHost>\n")
+        os.chmod(os.path.join(self.sites, "unifi-rrd.conf"), 0)   # root's only, as on willow
+        self.m.SITE_NAME = "status.example.net"
         hosts = os.path.join(self.logs, "unifi-rrd-hosts.log")
         open(hosts, "w").close()
         self.assertEqual(self.m.web_logs(), [(hosts, ":hosts")])
         self.m.update_web()
-        self.log(hosts, "wraith.lindb.net status.lindb.net", "lindb.net www.lindb.net",
-                 "lindb.net LINDB.NET:443", "wraith.lindb.net 203.0.113.9", "wraith.lindb.net evil.example",
-                 "wraith.lindb.net", "status.lindb.net status.lindb.net")
+        self.log(hosts, "willow.example.net status.example.net", "example.net www.example.net",
+                 "example.net EXAMPLE.NET:443", "willow.example.net 203.0.113.9", "willow.example.net evil.example",
+                 "willow.example.net", "status.example.net status.example.net")
         self.log(self.status, "1.2.3.4 - - [x] \"GET / HTTP/1.1\" 200 1")   # not read twice
         time.sleep(1.05)
         self.m.update_web()
         totals = json.loads(read(self.m._server_file("web.state")))["totals"]
-        self.assertEqual(totals, {"status.lindb.net": 2, "lindb.net": 2, "other": 3})
+        self.assertEqual(totals, {"status.example.net": 2, "example.net": 2, "other": 3})
 
     def test_display_shows_the_collectors_sites(self):
         home = os.path.join(self.tmp, "home")
         os.makedirs(home)
         self.m.ROLE, self.m.RRD_FILE = "display", os.path.join(home, "unifi.rrd")
         self.m.DATA_DIR, self.m.WEB_LOGS = self.tmp, "off"
-        self.m._save(os.path.join(home, "server-status.json"), {"host": "ghost"})
+        self.m._save(os.path.join(home, "server-status.json"), {"host": "hazel"})
         self.m.update_dynamic_rrd(os.path.join(home, "server-uptime.rrd"), {"uptime": 100})
-        self.m.update_dynamic_rrd(os.path.join(home, "web.rrd"), {self.m._sds("w", "lindb.net"): 5}, "0:U", "DERIVE")
-        self.m._save(os.path.join(home, "web-names.json"), {self.m._sds("w", "lindb.net"): "lindb.net"})
+        self.m.update_dynamic_rrd(os.path.join(home, "web.rrd"), {self.m._sds("w", "example.net"): 5}, "0:U", "DERIVE")
+        self.m._save(os.path.join(home, "web-names.json"), {self.m._sds("w", "example.net"): "example.net"})
         opts, defs = self.m.web_defs("day")
         self.assertEqual(check_graph(defs), [])
-        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["lindb.net (ghost)"])
+        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["example.net (hazel)"])
         self.assertIn("web.state", self.m.PUSH_EXCLUDE)
 
     def test_agent_counts(self):
-        rep = dict(AGENT_REPORT, web=[{"domain": "Haunt.lan", "requests": 12}, {"domain": "x y", "requests": 1},
+        rep = dict(AGENT_REPORT, web=[{"domain": "Holly.lan", "requests": 12}, {"domain": "x y", "requests": 1},
                                       {"domain": "a.net", "requests": -3}])
-        m, _ = self.m.machine_from_report("haunt", rep, None)
-        self.assertEqual(m["web"], {"haunt.lan": 12, "x": 1})
+        m, _ = self.m.machine_from_report("holly", rep, None)
+        self.assertEqual(m["web"], {"holly.lan": 12, "x": 1})
 
 
 # ----------------------------------------------------------- firewall --
@@ -2336,17 +2336,17 @@ class FirewallTests(Base):
 
     def test_one_graph_for_every_server(self):
         self.m.SERVER_PAGE = 1
-        self.m._save(self.m._server_file("server-status.json"), {"host": "wraith"})
+        self.m._save(self.m._server_file("server-status.json"), {"host": "willow"})
         self.count(100)
         self.m.update_firewall()
         rep = dict(AGENT_REPORT, firewall={"kind": "pf", "blocked": 42})
         m, _ = self.m.machine_from_report("vps2", rep, None)
         self.assertEqual(m["blocked"], 42)
-        m["title"] = "reaper"
+        m["title"] = "rowan"
         self.m.update_machine_rrds({"vps2": m})
         opts, defs = self.m.firewall_defs("day")
         self.assertEqual(check_graph(defs), [])
-        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["wraith", "reaper"])
+        self.assertEqual([x.split(":")[2].strip() for x in defs if x.startswith("AREA:")], ["willow", "rowan"])
         self.assertIn(("servers-firewall", "Blocked packets, all servers"), self.m.active_graphs())
 
     def test_agent_without_firewall(self):
@@ -2437,16 +2437,16 @@ class HomeAccessTests(Base):
         rec = {"title": "x", "online": False, "time": time.time()}
         bad = ["../../x", '"><script>', "a/b", "ok\n", "", 7, None, ["x"]]
         self.m._save(os.path.join(home, "machines.json"),
-                     {"order": bad + ["haunt"], "machines": {**{str(b): rec for b in bad}, "haunt": rec}})
-        self.assertEqual([i for _, _, i, _ in self.m.polled_machines()], ["haunt"])
-        self.m._save(os.path.join(home, "machines.json"), {"order": "haunt", "machines": []})
+                     {"order": bad + ["holly"], "machines": {**{str(b): rec for b in bad}, "holly": rec}})
+        self.assertEqual([i for _, _, i, _ in self.m.polled_machines()], ["holly"])
+        self.m._save(os.path.join(home, "machines.json"), {"order": "holly", "machines": []})
         self.assertEqual(self.m.polled_machines(), [])
 
     def test_wildcard_sites_count_as_one(self):
         f = self.m.hosts_line_domain
-        self.assertEqual(f("v a1.lindb.net", {"lindb.net", ".lindb.net"}), "*.lindb.net")
-        self.assertEqual(f("v lindb.net", {"lindb.net", ".lindb.net"}), "lindb.net")
-        self.assertEqual(f("v evil.example", {"lindb.net", ".lindb.net"}), "other")
+        self.assertEqual(f("v a1.example.net", {"example.net", ".example.net"}), "*.example.net")
+        self.assertEqual(f("v example.net", {"example.net", ".example.net"}), "example.net")
+        self.assertEqual(f("v evil.example", {"example.net", ".example.net"}), "other")
 
     def test_protect_changes_both_sites_and_can_run_again(self):
         r = self.protect()
@@ -2516,8 +2516,8 @@ class IkeaSensorTests(Base):
                 self.assertEqual(ik["names"][self.m._ikea_ds("g_2")], "Server rack (Office)")
 
     def test_tidy(self):
-        self.assertEqual([self.m.tidy(x) for x in ("Sovrum ", " a  b\t", "   ", None, 7, "Kök")],
-                         ["Sovrum", "a b", "", "", "7", "Kök"])
+        self.assertEqual([self.m.tidy(x) for x in ("Hall ", " a  b\t", "   ", None, 7, "Kök")],
+                         ["Hall", "a b", "", "", "7", "Kök"])
 
     def test_two_halves_are_one_sensor(self):
         self.m.DIRIGERA_TOKEN_FILE = os.path.join(self.tmp, "token")
@@ -2561,7 +2561,7 @@ class PublicPageTests(Base):
     def test_only_the_chosen_facts_get_out(self):
         self.m.SERVER_PAGE, self.m.ELECTRICITY_ZONE = 1, "SE1"
         self.m._save(self.m._server_file("server-status.json"),
-                     {"host": "wraith", "uptime": 90000, "cpu": 1.4, "mem": [1, 4], "disks": {"/": [1, 2], "/secret": [1, 2]},
+                     {"host": "willow", "uptime": 90000, "cpu": 1.4, "mem": [1, 4], "disks": {"/": [1, 2], "/secret": [1, 2]},
                       "temps": {"x": 50}, "kernel": "SECRET"})
         rep = dict(AGENT_REPORT)
         m, _ = self.m.machine_from_report("vps2", rep, None)
@@ -2574,7 +2574,7 @@ class PublicPageTests(Base):
         self.assertNotIn("SECRET", text)
         self.assertNotIn("secret", text)
         d = json.loads(text)
-        self.assertNotIn("wraith", text)
+        self.assertNotIn("willow", text)
         self.assertEqual(set(d), {"time", "servers"})
         self.assertEqual([x["name"] for x in d["servers"]], ["server 1", "server 2"])
         self.assertEqual(d["servers"][0], {"name": "server 1", "online": True, "uptime": 90000, "cpu": 1, "mem": 25,
