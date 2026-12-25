@@ -1,5 +1,10 @@
 # UniFi-RRDtool
 
+**[See the live demo](https://lindb88.github.io/UniFi-RRDtool/)**: the real
+pages, with made-up numbers.
+
+[![The overview page of the demo](demo/overview.png)](https://lindb88.github.io/UniFi-RRDtool/)
+
 rrdtool graphs for a UniFi gateway, served by Apache on Debian 13 or by
 httpd on OpenBSD.
 
@@ -828,3 +833,10 @@ pairing times out, check that your network's MTU is 1500.
 ## License
 
 MIT, see `LICENSE`.
+
+## The demo
+
+`demo/make_demo.py FOLDER` builds the demo: it runs the real script over a
+year of invented numbers (a home, three servers, their sites and electricity
+prices) and reads nothing from your network. It needs rrdtool and the DejaVu
+fonts and takes a couple of minutes. The result is on the `gh-pages` branch.
