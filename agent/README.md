@@ -1,9 +1,7 @@
 # dashagent
 
 The agent that reports a remote server's statistics for the **Servers**
-page. It came from the Dashboard project (lindb88/Dashboard) and keeps its
-name, its `_dashboard` login user and its output format, so servers that
-already run it need no changes.
+page. It runs on Debian and OpenBSD, behind a login of its own (`_dashboard`).
 
 unifi-rrd logs in over SSH as `_dashboard`, whose key can only run the
 agent, every 5 minutes, and once an hour asks it for pending OS updates.
@@ -22,7 +20,7 @@ agent/deploy-agent.sh -p 4022 -s vps1 -t "VPS 1" admin@willow.example.net
 uploads the right agent over SSH, runs `install-agent.sh` there as root
 (`-b su`, `sudo` or `doas`), checks that the `unifi-rrd` user can log in
 and, with `-s`, adds a `MACHINE` line to `/etc/unifi-rrd/unifi-rrd.conf`.
-To upgrade an agent later, run it again without `-s`. The service user's
+To update an agent, run both again, without `-s`. The service user's
 key (`_unifirrd` on OpenBSD, `unifi-rrd` on Debian) is made on first use, in
 the data folder: `/var/db/unifi-rrd/.ssh/id_ed25519` on OpenBSD,
 `/var/lib/unifi-rrd/.ssh/id_ed25519` on Debian.
@@ -34,12 +32,12 @@ restrict,command="/usr/local/bin/dashagent" ssh-ed25519 AAAA... unifi-rrd@hazel
 ```
 
 `dashagent` prints one JSON report to stdout and exits. It never listens on
-the network and needs no root privileges. The collector runs it locally on
+the network and needs no root privileges. unifi-rrd runs it locally on
 the main server and over SSH everywhere else.
 
 ## Output (agent schema 1)
 
-The agent reports raw, cumulative counters. The collector compares two
+The agent reports raw, cumulative counters. unifi-rrd compares two
 reports to compute CPU usage and network rates, so the agent stays a simple
 one-shot program and rates cover the whole polling interval.
 
@@ -47,13 +45,15 @@ one-shot program and rates cover the whole polling interval.
 | --- | --- |
 | `agent_schema`, `agent_version` | Output format and release. |
 | `time` | When the report was taken (RFC 3339, UTC, nanoseconds). |
-| `hostname`, `os`, `arch`, `uptime_seconds`, `load` | As in the data contract. |
+| `hostname`, `os`, `arch`, `uptime_seconds`, `load` | The machine's name, system, processor type, uptime and load averages. |
 | `cpu.count` | Number of CPUs. |
 | `cpu.total_ticks`, `cpu.idle_ticks` | Cumulative CPU time counters, summed over all CPUs. |
 | `memory`, `swap` | `total_bytes` and `used_bytes`. |
 | `disks[]` | `mount`, `fstype`, `total_bytes`, `used_bytes`. |
 | `network[]` | `interface`, cumulative `rx_bytes` and `tx_bytes`. |
 | `services[]` | `name` and `state` (`running`, `stopped`, `unknown`). |
+| `web[]` | `domain` and `requests`: lines per site in the access logs. |
+| `firewall` | `kind` and `blocked`: packets blocked by pf (OpenBSD), else `null`. |
 | `errors[]` | Problems with individual measurements. The rest of the report is still valid. |
 
 ## How each value is measured
@@ -71,7 +71,7 @@ one-shot program and rates cover the whole polling interval.
 ## Update checks
 
 `dashagent -updates` prints a different report: pending OS updates.
-Over SSH the collector requests it by asking to run `updates`; the forced
+Over SSH unifi-rrd requests it by asking to run `updates`; the forced
 command still runs the agent, and sshd passes the word along in
 `SSH_ORIGINAL_COMMAND`. Any other word gets the normal report.
 
@@ -114,7 +114,7 @@ it is `null`.
 
 ## OpenBSD: services and doas
 
-`rcctl check` normally works without root. If the dashboard shows a service
+`rcctl check` normally works without root. If the page shows a service
 as unknown with an error mentioning root, allow exactly that check in
 `/etc/doas.conf`, one line per service:
 

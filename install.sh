@@ -774,8 +774,7 @@ fi
 if [ "$ROLE" = collector ]; then
     echo "No pages here: the display machine draws them."
     if a2query -c unifi-rrd >/dev/null 2>&1; then
-        echo "  (the old pages at /$URL_PATH/ stop updating; 'a2disconf unifi-rrd' removes them,"
-        echo "   or redirect them: see the README)"
+        echo "  (the old pages at /$URL_PATH/ stop updating; 'a2disconf unifi-rrd' removes them)"
     fi
 elif [ -n "$SITE" ]; then
     SITE_CONF=/etc/apache2/sites-available/unifi-rrd.conf
