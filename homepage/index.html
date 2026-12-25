@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lindb.net</title>
+<meta name="description" content="lindb.net: servers, home network and projects.">
+<meta name="theme-color" content="#14289c">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2314289c'/%3E%3Crect x='4' y='3' width='8' height='10' fill='%23ffd64a'/%3E%3C/svg%3E">
+<!-- The font is Spleen, OpenBSD's console font. Copyright (c) 2018-2024
+     Frederic Cambus. BSD 2-clause license: https://github.com/fcambus/spleen
+     Built from homepage/index.src.html by homepage/build.py. -->
+<style>
+@font-face { font-family: Spleen; src: url(data:font/woff2;base64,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) format("woff2"); }
+:root {
+  --console: #14289c;   /* the blue OpenBSD boots in */
+  --text: #f1f4ff;
+  --dim: #b3c0ff;
+  --cursor: #ffd64a;
+  --down: #ffb09c;
+}
+* { box-sizing: border-box; margin: 0; }
+html { background: var(--console); color: var(--text); -webkit-text-size-adjust: 100%; }
+body { font: 16px/24px Spleen, ui-monospace, Menlo, Consolas, monospace; max-width: 84ch;
+       margin: 0 auto; padding: 24px 0 48px; }
+a { color: var(--cursor); text-underline-offset: 4px; }
+a:hover, a:focus-visible { background: var(--cursor); color: var(--console); text-decoration: none; outline: 0; }
+.bar { display: flex; justify-content: space-between; color: var(--dim); }
+h1 { font: inherit; }
+header { margin-bottom: 64px; }
+section { margin-bottom: 64px; }
+h2 { font-size: 16px; font-weight: 400; display: inline-block; background: var(--text); color: var(--console);
+     padding: 0 1ch; margin-bottom: 24px; }
+.in { padding-left: 8ch; }
+p { max-width: 68ch; }
+.dim { color: var(--dim); }
+
+.host { display: grid; grid-template-columns: 12ch 14ch 11ch 11ch 1fr; }
+.host.down { color: var(--down); }
+
+.net { display: grid; grid-template-columns: 12ch 1fr; }
+.net dt { color: var(--dim); }
+.net .bad { color: var(--down); }
+.things { display: grid; gap: 24px; }
+dd { max-width: 68ch; }
+footer { margin-top: 72px; }
+
+@media (max-width: 700px) {
+  body { padding: 16px 16px 40px; }
+  .in { padding-left: 0; }
+  header { margin-bottom: 48px; }
+  section { margin-bottom: 56px; }
+  .host { grid-template-columns: 14ch 14ch 1fr; margin-bottom: 16px; }
+  .host .name { grid-column: 1 / 3; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>lindb.net</h1>
+</header>
+<main>
+<section>
+  <h2>Servers right now</h2>
+  <div class="in">
+    <div id="hosts"><p class="dim" id="wait">Loading the latest numbers.</p></div>
+    <noscript><p>Turn on JavaScript to see the live numbers.</p></noscript>
+  </div>
+</section>
+<section id="network" hidden>
+  <h2>Home network</h2>
+  <div class="in"><dl class="net" id="net"></dl></div>
+</section>
+<section>
+  <h2>Things I run and make</h2>
+  <dl class="in things">
+    <div>
+      <dt><a href="https://github.com/lindb88/UniFi-RRDtool">UniFi-RRDtool</a></dt>
+      <dd>Graphs of a home network and its servers, drawn the old way with rrdtool. The numbers above come from it.</dd>
+    </div>
+    <div>
+      <dt><a href="https://garmin.lindb.net/">garmin.lindb.net</a></dt>
+      <dd>My training statistics: time, distance and steps, by week, month and year.</dd>
+    </div>
+    <div>
+      <dt><a href="https://ghostbot.lindb.net/">ghostbot.lindb.net</a></dt>
+      <dd>An Eggdrop-style IRC bot, written in Python, that protects channels. Request one for yours, or appeal a ban.</dd>
+    </div>
+  </dl>
+</section>
+</main>
+<footer class="bar"><span>Debian and OpenBSD</span><span id="updated"></span></footer>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var isNum = function (x) { return typeof x === "number" && isFinite(x); };
+
+  function add(parent, tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    n.textContent = text;
+    parent.appendChild(n);
+    return n;
+  }
+  function up(s) {
+    if (!isNum(s)) return "up";
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    return "up " + (d ? d + "d " + h + "h" : h ? h + "h " + m + "m" : m + "m");
+  }
+  function pct(name, v) { return name + " " + (isNum(v) ? v + "%" : "?"); }
+
+  function hosts(list) {
+    var box = $("hosts");
+    box.textContent = "";
+    list.forEach(function (s) {
+      var row = add(box, "div", "host" + (s.online ? "" : " down"), "");
+      add(row, "span", "name", String(s.name));
+      if (!s.online) { add(row, "span", "up", "down"); return; }
+      add(row, "span", "up", up(s.uptime));
+      add(row, "span", "use", pct("cpu", s.cpu));
+      add(row, "span", "use", pct("mem", s.mem));
+      add(row, "span", "use", pct("disk", s.disk));
+    });
+  }
+
+  function network(n) {
+    var box = $("net");
+    box.textContent = "";
+    var row = function (name, parts, bad) {
+      parts = parts.filter(Boolean);
+      if (!parts.length) return;
+      add(box, "dt", "", name);
+      add(box, "dd", bad ? "bad" : "", parts.join(", "));
+    };
+    if (!n) row("internet", ["no fresh numbers right now"], true);
+    else {
+      row("internet", [n.up === true ? "up" : n.up === false ? "down" : "", isNum(n.latency) && n.latency + " ms",
+        n.loss > 0 && n.loss + "% loss"], n.up === false);
+      var month = new Date().toLocaleDateString("en-GB", { month: "long" });
+      row("data used", [isNum(n.gb_today) && n.gb_today + " GB today", isNum(n.gb_month) && n.gb_month + " GB in " + month]);
+      row("gateway", [isNum(n.uptime) && up(n.uptime)]);
+      row("PoE power", [isNum(n.poe) && n.poe.toFixed(1) + " W" + (n.poe_budget ? " of " + n.poe_budget + " W" : "")]);
+    }
+    $("network").hidden = false;
+  }
+
+  function load() {
+    fetch("live/now.json", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (d) {
+      hosts(d.servers || []);
+      if ("network" in d) network(d.network);
+      var t = new Date(d.time * 1000), old = Date.now() / 1000 - d.time > 1200;
+      var two = function (n) { return ("0" + n).slice(-2); };
+      $("updated").textContent = (old ? "last updated " + t.toLocaleDateString("sv-SE") + " " : "updated ") +
+        two(t.getHours()) + ":" + two(t.getMinutes());
+    }).catch(function () {
+      if ($("wait")) $("wait").textContent = "The live numbers didn't load. Reload the page to try again.";
+    });
+  }
+  load();
+  setInterval(function () { if (!document.hidden) load(); }, 300000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lindb.net</title>
+<meta name="description" content="lindb.net: servers, home network and projects.">
+<meta name="theme-color" content="#14289c">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2314289c'/%3E%3Crect x='4' y='3' width='8' height='10' fill='%23ffd64a'/%3E%3C/svg%3E">
+<!-- The font is Spleen, OpenBSD's console font. Copyright (c) 2018-2024
+     Frederic Cambus. BSD 2-clause license: https://github.com/fcambus/spleen
+     Built from homepage/index.src.html by homepage/build.py. -->
+<style>
+@font-face { font-family: Spleen; src: url(data:font/woff2;base64,@FONT_TEXT@) format("woff2"); }
+:root {
+  --console: #14289c;   /* the blue OpenBSD boots in */
+  --text: #f1f4ff;
+  --dim: #b3c0ff;
+  --cursor: #ffd64a;
+  --down: #ffb09c;
+}
+* { box-sizing: border-box; margin: 0; }
+html { background: var(--console); color: var(--text); -webkit-text-size-adjust: 100%; }
+body { font: 16px/24px Spleen, ui-monospace, Menlo, Consolas, monospace; max-width: 84ch;
+       margin: 0 auto; padding: 24px 0 48px; }
+a { color: var(--cursor); text-underline-offset: 4px; }
+a:hover, a:focus-visible { background: var(--cursor); color: var(--console); text-decoration: none; outline: 0; }
+.bar { display: flex; justify-content: space-between; color: var(--dim); }
+h1 { font: inherit; }
+header { margin-bottom: 64px; }
+section { margin-bottom: 64px; }
+h2 { font-size: 16px; font-weight: 400; display: inline-block; background: var(--text); color: var(--console);
+     padding: 0 1ch; margin-bottom: 24px; }
+.in { padding-left: 8ch; }
+p { max-width: 68ch; }
+.dim { color: var(--dim); }
+
+.host { display: grid; grid-template-columns: 12ch 14ch 11ch 11ch 1fr; }
+.host.down { color: var(--down); }
+
+.net { display: grid; grid-template-columns: 12ch 1fr; }
+.net dt { color: var(--dim); }
+.net .bad { color: var(--down); }
+.things { display: grid; gap: 24px; }
+dd { max-width: 68ch; }
+footer { margin-top: 72px; }
+
+@media (max-width: 700px) {
+  body { padding: 16px 16px 40px; }
+  .in { padding-left: 0; }
+  header { margin-bottom: 48px; }
+  section { margin-bottom: 56px; }
+  .host { grid-template-columns: 14ch 14ch 1fr; margin-bottom: 16px; }
+  .host .name { grid-column: 1 / 3; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>lindb.net</h1>
+</header>
+<main>
+<section>
+  <h2>Servers right now</h2>
+  <div class="in">
+    <div id="hosts"><p class="dim" id="wait">Loading the latest numbers.</p></div>
+    <noscript><p>Turn on JavaScript to see the live numbers.</p></noscript>
+  </div>
+</section>
+<section id="network" hidden>
+  <h2>Home network</h2>
+  <div class="in"><dl class="net" id="net"></dl></div>
+</section>
+<section>
+  <h2>Things I run and make</h2>
+  <dl class="in things">
+    <div>
+      <dt><a href="https://github.com/lindb88/UniFi-RRDtool">UniFi-RRDtool</a></dt>
+      <dd>Graphs of a home network and its servers, drawn the old way with rrdtool. The numbers above come from it.</dd>
+    </div>
+    <div>
+      <dt><a href="https://garmin.lindb.net/">garmin.lindb.net</a></dt>
+      <dd>My training statistics: time, distance and steps, by week, month and year.</dd>
+    </div>
+    <div>
+      <dt><a href="https://ghostbot.lindb.net/">ghostbot.lindb.net</a></dt>
+      <dd>An Eggdrop-style IRC bot, written in Python, that protects channels. Request one for yours, or appeal a ban.</dd>
+    </div>
+  </dl>
+</section>
+</main>
+<footer class="bar"><span>Debian and OpenBSD</span><span id="updated"></span></footer>
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var isNum = function (x) { return typeof x === "number" && isFinite(x); };
+
+  function add(parent, tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    n.textContent = text;
+    parent.appendChild(n);
+    return n;
+  }
+  function up(s) {
+    if (!isNum(s)) return "up";
+    var d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    return "up " + (d ? d + "d " + h + "h" : h ? h + "h " + m + "m" : m + "m");
+  }
+  function pct(name, v) { return name + " " + (isNum(v) ? v + "%" : "?"); }
+
+  function hosts(list) {
+    var box = $("hosts");
+    box.textContent = "";
+    list.forEach(function (s) {
+      var row = add(box, "div", "host" + (s.online ? "" : " down"), "");
+      add(row, "span", "name", String(s.name));
+      if (!s.online) { add(row, "span", "up", "down"); return; }
+      add(row, "span", "up", up(s.uptime));
+      add(row, "span", "use", pct("cpu", s.cpu));
+      add(row, "span", "use", pct("mem", s.mem));
+      add(row, "span", "use", pct("disk", s.disk));
+    });
+  }
+
+  function network(n) {
+    var box = $("net");
+    box.textContent = "";
+    var row = function (name, parts, bad) {
+      parts = parts.filter(Boolean);
+      if (!parts.length) return;
+      add(box, "dt", "", name);
+      add(box, "dd", bad ? "bad" : "", parts.join(", "));
+    };
+    if (!n) row("internet", ["no fresh numbers right now"], true);
+    else {
+      row("internet", [n.up === true ? "up" : n.up === false ? "down" : "", isNum(n.latency) && n.latency + " ms",
+        n.loss > 0 && n.loss + "% loss"], n.up === false);
+      var month = new Date().toLocaleDateString("en-GB", { month: "long" });
+      row("data used", [isNum(n.gb_today) && n.gb_today + " GB today", isNum(n.gb_month) && n.gb_month + " GB in " + month]);
+      row("gateway", [isNum(n.uptime) && up(n.uptime)]);
+      row("PoE power", [isNum(n.poe) && n.poe.toFixed(1) + " W" + (n.poe_budget ? " of " + n.poe_budget + " W" : "")]);
+    }
+    $("network").hidden = false;
+  }
+
+  function load() {
+    fetch("live/now.json", { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (d) {
+      hosts(d.servers || []);
+      if ("network" in d) network(d.network);
+      var t = new Date(d.time * 1000), old = Date.now() / 1000 - d.time > 1200;
+      var two = function (n) { return ("0" + n).slice(-2); };
+      $("updated").textContent = (old ? "last updated " + t.toLocaleDateString("sv-SE") + " " : "updated ") +
+        two(t.getHours()) + ":" + two(t.getMinutes());
+    }).catch(function () {
+      if ($("wait")) $("wait").textContent = "The live numbers didn't load. Reload the page to try again.";
+    });
+  }
+  load();
+  setInterval(function () { if (!document.hidden) load(); }, 300000);
+})();
+</script>
+</body>
+</html>

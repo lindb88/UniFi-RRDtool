@@ -1,2 +1,5 @@
 # /etc/cron.d/unifi-rrd
 */5 * * * * unifi-rrd /usr/local/bin/unifi-rrd.py
+# Blocked packets: root counts them a minute before each run and writes only
+# the number to /var/lib/unifi-rrd-firewall/blocked.json (see firewall-count.sh).
+4-59/5 * * * * root [ -x /usr/local/lib/unifi-rrd/firewall-count ] && /usr/local/lib/unifi-rrd/firewall-count
