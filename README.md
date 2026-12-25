@@ -64,8 +64,8 @@ On the Debian server (Debian 12 or 13):
 
 ```
 su -                                   # become root (the dash matters)
-curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
-cd UniFi-RRDtool-hardening
+curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/main.tar.gz | tar xz
+cd UniFi-RRDtool-main
 sh install.sh
 ```
 
@@ -109,8 +109,8 @@ needs two runs (10 minutes) before it shows anything.
 ## Install on OpenBSD
 
 ```
-ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xzf -
-doas sh UniFi-RRDtool-hardening/install-openbsd.sh
+ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/main.tar.gz | tar xzf -
+doas sh UniFi-RRDtool-main/install-openbsd.sh
 ```
 
 (To move an existing installation here with its history, see *Moving to
@@ -181,8 +181,8 @@ As root:
    from the Dashboard project), and export what willow takes over:
 
    ```
-   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
-   cd UniFi-RRDtool-hardening
+   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/main.tar.gz | tar xz
+   cd UniFi-RRDtool-main
    sh install.sh
    unifi-rrd.py --export /root/unifi-rrd-export.tar.gz
    scp /root/unifi-rrd-export.tar.gz root@willow:
@@ -191,8 +191,8 @@ As root:
 3. **On willow:**
 
    ```
-   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xz
-   cd UniFi-RRDtool-hardening
+   curl -L https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/main.tar.gz | tar xz
+   cd UniFi-RRDtool-main
    sh install.sh --display --import /root/unifi-rrd-export.tar.gz
    ```
 
@@ -217,7 +217,7 @@ As root:
    and prints a line like
    `sh install.sh --allow-collector 'ssh-ed25519 AAAA... unifi-rrd@hazel'`.
 
-5. **On willow:** run that line, in the UniFi-RRDtool-hardening folder. Then press
+5. **On willow:** run that line, in the UniFi-RRDtool-main folder. Then press
    Enter on hazel: the installer tests a send, and from then on every run
    sends.
 
@@ -328,8 +328,8 @@ running poll to finish; data collected after it stays on the old server
 On the new server (OpenBSD), as root:
 
 ```
-ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/hardening.tar.gz | tar xzf -
-doas sh UniFi-RRDtool-hardening/install-openbsd.sh --import /home/admin/unifi-rrd-export.tar.gz
+ftp -o - https://github.com/lindb88/UniFi-RRDtool/archive/refs/heads/main.tar.gz | tar xzf -
+doas sh UniFi-RRDtool-main/install-openbsd.sh --import /home/admin/unifi-rrd-export.tar.gz
 ```
 
 `--import` restores every RRD from its dump with the new server's own
@@ -346,8 +346,8 @@ needed to build the agent):
 
 ```
 pkg_add go
-UniFi-RRDtool-hardening/agent/build.sh
-doas UniFi-RRDtool-hardening/agent/deploy-agent.sh -s hazel -t hazel admin@hazel.lan
+UniFi-RRDtool-main/agent/build.sh
+doas UniFi-RRDtool-main/agent/deploy-agent.sh -s hazel -t hazel admin@hazel.lan
 ```
 
 The id after `-s` must be the old server's short host name (the one
